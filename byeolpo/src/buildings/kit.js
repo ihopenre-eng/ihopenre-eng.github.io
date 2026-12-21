@@ -590,7 +590,7 @@ export function makeBuilding(w, floors, rr, opts = {}) {
 
   const shopW = w - 0.6;
   if (!opts.closed && rr.chance(0.8)) {
-    const shop = rr.pick(SHOPS);
+    const shop = Number.isFinite(opts.shopIdx) ? SHOPS[opts.shopIdx % SHOPS.length] : rr.pick(SHOPS);
     const it = makeInterior(shopW, 2.75, shop, rr);
     it.position.set(0, 1.525, 0.03);
     it.userData.noMerge = true;
@@ -621,7 +621,7 @@ export function makeBuilding(w, floors, rr, opts = {}) {
   }
 
   if (floors >= 2 && rr.chance(0.75)) {
-    const s = rr.pick(VERTICAL_SIGNS);
+    const s = Number.isFinite(opts.signIdx) ? VERTICAL_SIGNS[opts.signIdx % VERTICAL_SIGNS.length] : rr.pick(VERTICAL_SIGNS);
     const on = rr.chance(0.88);
     const vs = vsignMaterial(s, on);
     const sw = 0.72, sh = Math.min(sw * vs.h, (floors - 0.4) * FLOOR_H);

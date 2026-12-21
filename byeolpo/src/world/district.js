@@ -49,7 +49,7 @@ export function getDistrict(seed = 'yetgol') {
           lots.push({
             x: cx, z: cz, ry: Math.atan2(nx, nz), w: w - 0.1,
             floors: tall ? R.int(3, 6) : R.int(1, 4), depth: D, seed: Math.floor(R.next() * 1e9),
-            closed: R.chance(0.22), signLeft: idx % 2 === 1,
+            closed: R.chance(0.22), signLeft: idx % 2 === 1, shopIdx: R.int(0, 999), signIdx: R.int(0, 999),
           });
           t += w;
           idx++;

@@ -56,7 +56,7 @@ export default function create(ctx) {
           }
           const raw = new THREE.Group();
           for (const lot of lots) {
-            const b = makeBuilding(lot.w, lot.floors, rng('lot' + lot.seed), { depth: lot.depth, closed: lot.closed, signLeft: lot.signLeft });
+            const b = makeBuilding(lot.w, lot.floors, rng('lot' + lot.seed), { depth: lot.depth, closed: lot.closed, signLeft: lot.signLeft, shopIdx: lot.shopIdx, signIdx: lot.signIdx });
             b.group.position.set(lot.x, 0, lot.z);
             b.group.rotation.y = lot.ry;
             raw.add(b.group);

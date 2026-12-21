@@ -303,7 +303,7 @@ export function createTileManager(d) {
       // A switched-off layer builds nothing new; what it already shows stays until the tile leaves.
       if (slot.pending) cancelPending(slot);
       if (rec.want < 0 && slot.shown) {
-        disposeQueue.push({ shown: slot.shown, layer });
+        retire(slot.shown, layer);
         slot.shown = null;
       }
       return;
@@ -312,7 +312,7 @@ export function createTileManager(d) {
     if (slot.pending && slot.pending.level !== t) cancelPending(slot);
     if (t === -1) {
       if (slot.shown) {
-        disposeQueue.push({ shown: slot.shown, layer });
+        retire(slot.shown, layer);
         slot.shown = null;
       }
       return;
@@ -495,6 +495,18 @@ export function createTileManager(d) {
       waiters.splice(i, 1);
       w.resolve();
     }
+  }
+
+  /**
+   * A tile result that left the ring: take it out of the scene now (cheap), and queue only the
+   * expensive part (collider removal, GPU dispose). Before, the object stayed in the scene until
+   * its turn in the queue — after a teleport or a tier change hundreds of stale tiles kept drawing
+   * for ~300 frames.
+   */
+  function retire(shown, layer) {
+    if (shown.object3d && shown.object3d.parent) shown.object3d.parent.remove(shown.object3d);
+    shown.lights = null;
+    disposeQueue.push({ shown, layer });
   }
 
   function processDisposals(max) {

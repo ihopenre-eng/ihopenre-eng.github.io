@@ -3,12 +3,18 @@
 //  - 천체: 위도 35°, 5월 초의 태양 경로(시각에 따라 움직임, 0.2° 양자화), 달은 반대편
 //  - 하늘 셰이더: 낮 그라데이션 + 태양 원반 + FBM 구름, 밤에는 나트륨 광해가 구름 밑면을 물들인다
 //  - 날씨별 안개 밀도(비 오는 밤은 50 m 앞이 흐려질 정도), 빗줄기(카메라 주변, 가까운 광원 색으로 물듦)
-//  - 광원 풀: quality.maxPointLights 개의 PointLight를 상주시키고 submit()을 거리·우선순위로 배정
+//  - 광원 풀: quality.maxPointLights 개의 PointLight, quality.maxSpotLights 개의 SpotLight(전조등 원뿔)를
+//    상주시키고 submit()을 우선순위·거리로 배정한다. 개수는 부팅 때 고정(셰이더 재컴파일 방지)
 //  - 환경맵(PMREM)을 밤/날씨 변화에 따라 envUpdateSec마다 다시 굽는다
+//  - 그림자 패스 비용(성능 B): 그림자 카메라는 gfx.layers.NO_SHADOW 를 빼고 SHADOW_ONLY 를 더 본다.
+//    밤(달빛 그림자는 약하다)에는 저사양 티어에서 그림자 맵을 N 프레임에 한 번만 다시 그린다(SHADOW_NIGHT_EVERY).
+//    정적인 것은 그대로 맞고, 카메라가 멈춰 있을 때 움직이는 것(다른 차·사람)의 달그림자만 최대 N−1 프레임 늦는다.
+//    카메라가 움직이거나(플레이어가 걷거나 운전 중) 광원 방향이 바뀌면 매 프레임 다시 그린다. 낮에는 매 프레임.
+//  - 빗줄기는 반사 패스에서 빠진다(gfx.layers.NO_REFLECT).
 // 쇼케이스(showcase/yetgol.js)에서 검증한 밤 룩을 기준값으로 썼다.
 
 import {
-  DirectionalLight, HemisphereLight, PointLight, Color, Vector3, Mesh, SphereGeometry, ShaderMaterial,
+  DirectionalLight, HemisphereLight, PointLight, SpotLight, Color, Vector3, Mesh, SphereGeometry, ShaderMaterial,
   BackSide, PCFShadowMap, PMREMGenerator, Scene, BufferGeometry, BufferAttribute, LineSegments, AdditiveBlending,
 } from 'three';
 
@@ -65,6 +71,13 @@ const FOG_DENSITY = 0.00035;
 const FOG_HEIGHT = 180;
 const WET_SEC = 60;                        // rain soaks the ground in a minute ...
 const DRY_SEC = 300;                       // ... and it dries in five
+/** at night (moonlight) the shadow map is redrawn every N frames; 1 = every frame */
+const SHADOW_NIGHT_EVERY = { low: 4, medium: 2, high: 1, ultra: 1 };
+const SHADOW_NIGHT_FROM = 0.6;             // `night` above which the night policy applies
+const SHADOW_JUMP = 0.2;                   // redraw at once when the frustum centre moved this share of the range ...
+const SHADOW_CAM_MOVE = 0.15;              // ... or the camera itself moved this far (m)
+/** gfx.layers fallbacks (stub gfx) */
+const LAYER = { NO_SHADOW: 1, NO_REFLECT: 4, SHADOW_ONLY: 5 };
 
 // linear, scene-referred colours
 const C = {
@@ -98,6 +111,9 @@ const mix3 = (out, a, b, t) => {
 };
 
 const tmpColor = new Color();
+const Y_UP = new Vector3(0, 1, 0);
+/** light pool assignment: highest score first */
+const byScore = (a, b) => b._score - a._score;
 function makeRain(count) {
   const pos = new Float32Array(count * 6), end = new Float32Array(count * 2);
   let a = 12345;
@@ -154,6 +170,7 @@ export default function create(ctx) {
 
   let night = 0;
   const pool = [];                          // 상주 PointLight
+  const spots = [];                         // 상주 SpotLight (type:'spot' 요청)
   const requests = [];                      // 이번 프레임의 submit
   let rain = null;
   let lastEnv = { night: -1, cloud: -1, t: -1e9 };
@@ -170,17 +187,38 @@ export default function create(ctx) {
   let dome = null;
   let envMap = null;
   let envTarget = null;
+  /** @type {PMREMGenerator|null} */
+  let pmrem = null;
+  /** @type {Scene|null} */
+  let envScene = null;
   let shadowRange = SHADOW_RANGE_MAX;
+  let shadowAge = 0;                         // frames since the shadow map was last drawn
+  let shadowEvery = 1;
+  const shadowAt = new Vector3(1e9, 0, 1e9); // frustum centre of the last drawn shadow map
+  const shadowEye = new Vector3(1e9, 0, 1e9); // camera position at the last drawn shadow map
+  const shadowDir = new Vector3();           // light direction of the last drawn shadow map
   const zen = [0, 0, 0];
   const hor = [0, 0, 0];
   const gnd = [0, 0, 0];
   const col = [0, 0, 0];
   const sc = [0, 0, 0];
+  const grey = [0, 0, 0];
+  // apply() runs every frame through dawn and dusk: no allocation in it
+  const sunReal = new Vector3();
+  const gradeBase = { exposure: EXPOSURE_DAY };
   const right = new Vector3();
   const up = new Vector3();
   const centre = new Vector3();
   const fwd = new Vector3();
   const hourEvent = { hour: 0 };
+  const layersOf = () => {
+    const g = ctx.sys.gfx && ctx.sys.gfx.layers;
+    return {
+      NO_SHADOW: g && Number.isInteger(g.NO_SHADOW) ? g.NO_SHADOW : LAYER.NO_SHADOW,
+      NO_REFLECT: g && Number.isInteger(g.NO_REFLECT) ? g.NO_REFLECT : LAYER.NO_REFLECT,
+      SHADOW_ONLY: g && Number.isInteger(g.SHADOW_ONLY) ? g.SHADOW_ONLY : LAYER.SHADOW_ONLY,
+    };
+  };
 
   function paintDome() {
     if (!dome || !dome.geometry.attributes.color) return;
@@ -205,13 +243,13 @@ export default function create(ctx) {
     const az = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(LAT) - Math.tan(DECL) * Math.cos(LAT));
     const q = 0.2 * Math.PI / 180;
     const elq = Math.round(el / q) * q, azq = Math.round(az / q) * q;
-    const sunReal = new Vector3(-Math.sin(azq) * Math.cos(elq), Math.sin(elq), Math.cos(azq) * Math.cos(elq));
+    sunReal.set(-Math.sin(azq) * Math.cos(elq), Math.sin(elq), Math.cos(azq) * Math.cos(elq));
     sun.elevation = el;
     // 그림자 광원: 낮엔 태양, 밤엔 달(태양 반대편, 너무 낮지 않게)
     if (sunReal.y > -0.05) sunDir.copy(sunReal); else sunDir.set(-sunReal.x, Math.max(0.45, -sunReal.y), -sunReal.z).normalize();
     sun.dir.copy(sunReal);
     moon.dir.set(-sunReal.x, Math.abs(sunReal.y) + 0.2, -sunReal.z).normalize();
-    right.crossVectors(new Vector3(0, 1, 0), sunDir).normalize();
+    right.crossVectors(Y_UP, sunDir).normalize();
     up.crossVectors(sunDir, right).normalize();
     night = h < 12 ? 1 - smooth(DAWN[0], DAWN[1], h) : smooth(DUSK[0], DUSK[1], h);
     cityLights = smooth(0.25, 0.6, night);
@@ -227,7 +265,9 @@ export default function create(ctx) {
 
     mix3(zen, C.zenithDay, C.zenithNight, night);
     mix3(hor, C.horizonDay, C.horizonNight, night);
-    const grey = [C.overcast[0] * (day + 0.06), C.overcast[1] * (day + 0.07), C.overcast[2] * (day + 0.1)];
+    grey[0] = C.overcast[0] * (day + 0.06);
+    grey[1] = C.overcast[1] * (day + 0.07);
+    grey[2] = C.overcast[2] * (day + 0.1);
     mix3(zen, zen, grey, cloud * 0.9);
     mix3(hor, hor, grey, cloud * 0.8);
     mix3(gnd, C.groundDay, C.groundNight, night);
@@ -278,7 +318,10 @@ export default function create(ctx) {
     u.uLightning.value = weather.lightning;
 
     const gfx = ctx.sys.gfx;
-    if (gfx && typeof gfx.setGrade === 'function') gfx.setGrade({ exposure: EXPOSURE_DAY + (EXPOSURE_NIGHT - EXPOSURE_DAY) * night }, 'base');
+    if (gfx && typeof gfx.setGrade === 'function') {
+      gradeBase.exposure = EXPOSURE_DAY + (EXPOSURE_NIGHT - EXPOSURE_DAY) * night;
+      gfx.setGrade(gradeBase, 'base');                 // setGrade copies the values
+    }
   }
 
   /** Keep the shadow frustum around the view, moving it in whole texels so edges do not crawl. */
@@ -305,23 +348,61 @@ export default function create(ctx) {
     light.position.copy(centre).addScaledVector(sunDir, SHADOW_DEPTH * 0.5);
     light.target.updateMatrixWorld();
     light.updateMatrixWorld();
+    scheduleShadow();
   }
 
+  /**
+   * Shadow map refresh policy. The light's shadow camera matrices only change when the map is drawn
+   * (three updates them inside the shadow pass), so a skipped frame keeps a consistent old map.
+   */
+  function scheduleShadow() {
+    const tier = ctx.quality && ctx.quality.tier;
+    shadowEvery = night >= SHADOW_NIGHT_FROM ? Math.max(1, SHADOW_NIGHT_EVERY[tier] || 1) : 1;
+    const sh = light.shadow;
+    const eye = ctx.camera ? ctx.camera.position : centre;
+    if (shadowEvery <= 1) {
+      sh.autoUpdate = true;
+      shadowAge = 0;
+      shadowAt.copy(centre);
+      shadowEye.copy(eye);
+      shadowDir.copy(sunDir);
+      return;
+    }
+    sh.autoUpdate = false;
+    shadowAge++;
+    const jump = shadowRange * SHADOW_JUMP;
+    if (shadowAge >= shadowEvery || centre.distanceToSquared(shadowAt) > jump * jump
+      || eye.distanceToSquared(shadowEye) > SHADOW_CAM_MOVE * SHADOW_CAM_MOVE || shadowDir.dot(sunDir) < 0.99999) {
+      sh.needsUpdate = true;
+      shadowAge = 0;
+      shadowAt.copy(centre);
+      shadowEye.copy(eye);
+      shadowDir.copy(sunDir);
+    }
+  }
+
+  /**
+   * PMREM: the generator (its blur/GGX materials and source target) and the capture scene live as long
+   * as the system; a rebuild used to create and dispose all of them every envUpdateSec during twilight.
+   * The previous target is freed after the new one is in place (no frame without an environment).
+   */
   function buildEnvMap() {
     const renderer = ctx.renderer;
     if (!renderer || !dome) return;
     try {
-      const pmrem = new PMREMGenerator(renderer);
-      const s = new Scene();
-      const copy = new Mesh(dome.geometry, dome.material);
-      copy.scale.setScalar(50);
-      s.add(copy);
-      if (envTarget) envTarget.dispose();
-      envTarget = pmrem.fromScene(s, 0, 1, 200);
+      if (!pmrem) pmrem = new PMREMGenerator(renderer);
+      if (!envScene) {
+        envScene = new Scene();
+        const copy = new Mesh(dome.geometry, dome.material);
+        copy.scale.setScalar(50);
+        envScene.add(copy);
+      }
+      const old = envTarget;
+      envTarget = pmrem.fromScene(envScene, 0, 1, 200);
       lastEnv = { night, cloud: weather.cloudCover, t: ctx.time.real || 0 };
       envMap = envTarget.texture;
-      pmrem.dispose();
       ctx.scene.environment = envMap;
+      if (old) old.dispose();
     } catch (err) {
       ctx.debug.warn('env', 'stub: no environment map (' + (err && err.message) + ')');
       envMap = null;
@@ -337,7 +418,10 @@ export default function create(ctx) {
     weatherAuto: false,
     lights: {
       maxPoint: 0, maxSpot: 0,
-      /** @param {{type?:'point'|'spot', position:{x:number,y:number,z:number}, color:any, intensity:number, distance?:number, priority?:number}} r */
+      /**
+       * point(기본) 또는 spot. spot 은 direction(단위 벡터)·angle(반각, rad)·penumbra 를 더 받는다.
+       * @param {{type?:'point'|'spot', position:{x:number,y:number,z:number}, direction?:{x:number,y:number,z:number}, angle?:number, penumbra?:number, color:any, intensity:number, distance?:number, priority?:number}} r
+       */
       submit(r) { if (r && r.position && requests.length < 256) requests.push(r); },
     },
     get night() {
@@ -349,10 +433,14 @@ export default function create(ctx) {
     get envMap() {
       return envMap;
     },
+    /** shadow map refresh: every N frames right now (1 = every frame) */
+    get shadowEvery() {
+      return shadowEvery;
+    },
 
     init() {
       const scene = ctx.scene;
-      right.crossVectors(new Vector3(0, 1, 0), sunDir).normalize();
+      right.crossVectors(Y_UP, sunDir).normalize();
       up.crossVectors(sunDir, right).normalize();
 
       if (scene) {
@@ -371,6 +459,11 @@ export default function create(ctx) {
         cam.updateProjectionMatrix();
         light.shadow.bias = -0.0004;
         light.shadow.normalBias = 0.05;
+        // 그림자 패스가 보는 레이어: 전부 − NO_SHADOW (SHADOW_ONLY 포함). 0번 밖의 비트가 켜져 있으면 three 는
+        // 주 카메라 대신 이 마스크를 쓴다(WebGLShadowMap).
+        const gl = layersOf();
+        cam.layers.enableAll();
+        cam.layers.disable(gl.NO_SHADOW);
         scene.add(light);
         scene.add(light.target);
 
@@ -387,7 +480,20 @@ export default function create(ctx) {
           pool.push(l);
         }
         env.lights.maxPoint = nP;
+        // 스폿 풀: 전조등 원뿔. 그림자 없음. 타깃도 씬에 넣어 행렬이 자동 갱신되게 한다
+        const nS = Math.max(0, ctx.quality.maxSpotLights | 0);
+        for (let i = 0; i < nS; i++) {
+          const l = new SpotLight(0xffffff, 0, 40, 0.4, 0.6, 2);
+          l.name = 'env.spot' + i;
+          l.castShadow = false;
+          l.target.name = 'env.spot' + i + '.target';
+          scene.add(l);
+          scene.add(l.target);
+          spots.push(l);
+        }
+        env.lights.maxSpot = nS;
         rain = makeRain(Math.max(500, ctx.quality.rainDrops | 0));
+        rain.layers.set(layersOf().NO_REFLECT);      // 젖은 노면 반사에는 거의 안 보인다
         scene.add(rain);
 
         const geo = new SphereGeometry(1, 48, 24);
@@ -454,6 +560,8 @@ export default function create(ctx) {
       ctx.events.on('gfx:contextRestored', () => {
         if (envTarget) envTarget.dispose();
         envTarget = null;
+        if (pmrem) pmrem.dispose();
+        pmrem = null;
         buildEnvMap();
       });
     },
@@ -546,21 +654,38 @@ export default function create(ctx) {
       }
       // 광원 풀 배정: 우선순위 → 카메라 거리
       const cam = ctx.camera;
-      if (cam && pool.length) {
+      if (cam && (pool.length || spots.length)) {
         for (const r of requests) {
           const dx = r.position.x - cam.position.x, dy = r.position.y - cam.position.y, dz = r.position.z - cam.position.z;
           r._score = (r.priority || 0) * 1000 - (dx * dx + dy * dy + dz * dz);
         }
-        requests.sort((a, b) => b._score - a._score);
-        for (let i = 0; i < pool.length; i++) {
-          const l = pool[i], r = requests[i];
-          if (r) {
+        requests.sort(byScore);
+        let pi = 0, si = 0;
+        for (let k = 0; k < requests.length && (pi < pool.length || si < spots.length); k++) {
+          const r = requests[k];
+          if (r.type === 'spot') {
+            if (si >= spots.length) continue;
+            const l = spots[si++], d = r.direction;
+            l.position.set(r.position.x, r.position.y, r.position.z);
+            if (d) l.target.position.set(r.position.x + d.x * 10, r.position.y + d.y * 10, r.position.z + d.z * 10);
+            else l.target.position.set(r.position.x, r.position.y - 10, r.position.z);
+            l.target.updateMatrixWorld();
+            if (r.color && r.color.isColor) l.color.copy(r.color); else l.color.set(r.color ?? 0xffffff);
+            l.intensity = r.intensity;
+            l.distance = r.distance ?? 40;
+            l.angle = r.angle ?? 0.4;
+            l.penumbra = r.penumbra ?? 0.6;
+          } else {
+            if (pi >= pool.length) continue;
+            const l = pool[pi++];
             l.position.set(r.position.x, r.position.y, r.position.z);
             if (r.color && r.color.isColor) l.color.copy(r.color); else l.color.set(r.color ?? 0xffffff);
             l.intensity = r.intensity;
             l.distance = r.distance ?? 20;
-          } else l.intensity = 0;
+          }
         }
+        for (; pi < pool.length; pi++) pool[pi].intensity = 0;
+        for (; si < spots.length; si++) spots[si].intensity = 0;
       }
       if (rain) {
         const ru = rain.material.uniforms;
@@ -570,8 +695,14 @@ export default function create(ctx) {
         if (cam) ru.uAnchor.value.copy(cam.position);
         for (let i = 0; i < RAIN_LIGHTS; i++) {
           const r = requests[i];
-          if (r) { ru.uLP.value[i].set(r.position.x, r.position.y, r.position.z); tmpColor.set(r.color ?? 0xffffff); ru.uLC.value[i].copy(tmpColor).multiplyScalar(r.intensity * 0.05); }
-          else ru.uLC.value[i].setRGB(0, 0, 0);
+          if (r) {
+            // 스폿은 빔 안쪽(광원 앞 4 m)의 빗줄기를 밝힌다. 등방 근사라 세기를 낮춘다
+            const d = r.type === 'spot' ? r.direction : null;
+            if (d) ru.uLP.value[i].set(r.position.x + d.x * 4, r.position.y + d.y * 4, r.position.z + d.z * 4);
+            else ru.uLP.value[i].set(r.position.x, r.position.y, r.position.z);
+            if (r.color && r.color.isColor) tmpColor.copy(r.color); else tmpColor.set(r.color ?? 0xffffff);
+            ru.uLC.value[i].copy(tmpColor).multiplyScalar(r.intensity * (d ? 0.012 : 0.05));
+          } else ru.uLC.value[i].setRGB(0, 0, 0);
         }
         ru.uAmb.value.setRGB(0.012 + 0.08 * (1 - night), 0.012 + 0.08 * (1 - night), 0.014 + 0.09 * (1 - night));
       }
@@ -594,6 +725,8 @@ export default function create(ctx) {
           light.shadow.map = null;
         }
       }
+      light.shadow.needsUpdate = true;
+      shadowAge = 0;
     },
 
     dispose() {
@@ -607,6 +740,7 @@ export default function create(ctx) {
         }
         if (hemi) scene.remove(hemi);
         for (const l of pool) scene.remove(l);
+        for (const l of spots) { scene.remove(l); scene.remove(l.target); }
         if (rain) { scene.remove(rain); rain.geometry.dispose(); rain.material.dispose(); }
         if (dome) {
           scene.remove(dome);
@@ -616,6 +750,9 @@ export default function create(ctx) {
         if (scene.environment === envMap) scene.environment = null;
       }
       if (envTarget) envTarget.dispose();
+      if (pmrem) pmrem.dispose();
+      pmrem = null;
+      envScene = null;
       light = hemi = dome = null;
       envMap = envTarget = null;
     },

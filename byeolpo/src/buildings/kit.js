@@ -1,15 +1,21 @@
 // 별포 BYEOLPO — buildings/kit.js
 // 한국 골목 상가 건물 생성 키트. showcase/yetgol.js 에서 검증한 생성기를 엔진용으로 옮겼다.
-// 엔진용 차이:
-//  - 텍스처·재질 캐시: 같은 상호·같은 크기의 파사드는 재질을 공유한다(GPU 메모리와 드로우콜 절감).
-//  - 다중 재질 메시 없음: 메시마다 재질 하나 → 타일 단위로 재질별 병합(mergeByMaterial) 가능.
-//  - 광원은 만들지 않고 기술만 돌려준다(엔진의 고정 광원 풀이 가까운 것만 켠다).
-//  - 발광 재질은 nightMats 에 등록되어 env.cityLights 에 따라 밝기가 바뀐다.
+//
+// 배칭 구조(성능 A): 한 타일의 건물 전부가 재질 두 개 = 메시 두 개다.
+//  - 외피(shell): 파사드·측벽·옥상·소품·간판·셔터. 정점 속성 aMode 로 나뉘고(shaders.js), 파사드는
+//    벽 견본 텍스처 배열 + 절차적 창호(예전 캔버스 파사드와 같은 규칙)라 건물마다 텍스처를 만들지 않는다.
+//    간판·입간판·창 글자는 아틀라스 한 장, 밤 밝기·깜빡임은 유니폼(uCityLights, uBldTime) + 정점 속성.
+//  - 유리 실내(glass): 방 좌표계를 정점 속성으로 넘겨 모든 상점 유리를 한 번에 그린다. 상호별 텍스처는 배열.
+//  공유 텍스처는 createAssets() 가 한 번 만든다(quality.textureScale 반영). 타일 지오메트리만 타일과 함께 해제된다.
+//
+// 결정성: makeBuilding 은 필지 rr 를 예전과 같은 순서로 소비한다(같은 시드 → 같은 상점·간판·소품 배치).
 // 모든 상호·간판 문구는 가상이다.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { GeoWriter } from './geo.js';
+import { MODE } from './shaders.js';
 
-const PX = 28;                    // 파사드 텍스처 해상도(px/m)
+const PX = 28;                    // 예전 파사드 텍스처 해상도(px/m). 셰이더의 '1 px' 단위
 export const GROUND_FLOOR = 3.9;
 export const FLOOR_H = 3.0;
 
@@ -74,10 +80,6 @@ function noiseFill(ctx, w, h, amount, size = 1, alpha = 0.08, rr = R) {
     ctx.fillRect(rr.next() * w, rr.next() * h, size, size);
   }
 }
-function hexMul(hex, k) {
-  const c = new THREE.Color(hex);
-  return `rgb(${Math.min(255, c.r * 255 * k) | 0},${Math.min(255, c.g * 255 * k) | 0},${Math.min(255, c.b * 255 * k) | 0})`;
-}
 
 const WALL_STYLES = [
   { kind: 'tile', base: '#9c8467', tint: ['#a88d6d', '#8f7659', '#b49a79'], tw: 0.30, th: 0.10, grout: '#6c5b49' },
@@ -88,159 +90,6 @@ const WALL_STYLES = [
   { kind: 'tile', base: '#7d8b8f', tint: ['#86959a', '#748286', '#8f9ea3'], tw: 0.10, th: 0.10, grout: '#5c6669' },
 ];
 const WINDOW_SIGNS = ['당구장', '노래방', '학원', '치과', '사무실', '임대', 'PC', '미용실', '스크린골프'];
-
-/**
- * 파사드 텍스처 세트. 캔버스 좌표 (0,0) = 좌상단 = 건물 꼭대기 왼쪽.
- * map(알베도) · emissive(켜진 창) · rough · height → normal.
- */
-function facadeTextures(w, floors, style, rr) {
-  const H = GROUND_FLOOR + floors * FLOOR_H + 0.6;
-  const cw = Math.round(w * PX), ch = Math.round(H * PX);
-  const col = canvas(cw, ch), emi = canvas(cw, ch), rou = canvas(cw, ch), hei = canvas(cw, ch);
-  const c = col.getContext('2d'), e = emi.getContext('2d'), r = rou.getContext('2d'), h = hei.getContext('2d');
-  const Y = (m) => ch - m * PX;   // 지면 기준 높이(m) → 캔버스 y
-
-  // 벽 바탕
-  c.fillStyle = style.base; c.fillRect(0, 0, cw, ch);
-  e.fillStyle = '#000'; e.fillRect(0, 0, cw, ch);
-  r.fillStyle = '#9a9a9a'; r.fillRect(0, 0, cw, ch);
-  h.fillStyle = '#808080'; h.fillRect(0, 0, cw, ch);
-  if (style.kind === 'tile' || style.kind === 'brick') {
-    const tw = style.tw * PX, th = style.th * PX;
-    for (let y = 0, row = 0; y < ch; y += th, row++) {
-      const off = style.kind === 'brick' || style.tw > style.th ? (row % 2) * tw * 0.5 : 0;
-      for (let x = -off; x < cw; x += tw) {
-        c.fillStyle = rr.pick(style.tint);
-        c.globalAlpha = 0.55 + 0.45 * rr.next();
-        c.fillRect(x + 0.6, y + 0.6, tw - 1.2, th - 1.2);
-        c.globalAlpha = 1;
-      }
-    }
-    c.strokeStyle = style.grout; h.strokeStyle = '#404040'; c.lineWidth = h.lineWidth = 1;
-    for (let y = 0, row = 0; y < ch; y += th, row++) {
-      c.beginPath(); c.moveTo(0, y); c.lineTo(cw, y); c.stroke();
-      h.beginPath(); h.moveTo(0, y); h.lineTo(cw, y); h.stroke();
-      const off = style.kind === 'brick' || style.tw > style.th ? (row % 2) * tw * 0.5 : 0;
-      for (let x = -off; x < cw; x += tw) {
-        c.beginPath(); c.moveTo(x, y); c.lineTo(x, y + th); c.stroke();
-        h.beginPath(); h.moveTo(x, y); h.lineTo(x, y + th); h.stroke();
-      }
-    }
-  } else {
-    noiseFill(c, cw, ch, cw * ch * 0.05, 2, 0.06, rr);
-  }
-  // 층 슬래브 띠(노출 콘크리트)
-  for (let f = 0; f <= floors; f++) {
-    const y0 = GROUND_FLOOR + f * FLOOR_H;
-    c.fillStyle = '#8d8a84'; c.fillRect(0, Y(y0 + 0.12), cw, 0.28 * PX);
-    h.fillStyle = '#a0a0a0'; h.fillRect(0, Y(y0 + 0.12), cw, 0.28 * PX);
-  }
-  // 옥상 난간 갓돌
-  c.fillStyle = '#77736c'; c.fillRect(0, 0, cw, 0.22 * PX);
-  // 1층: 상가 구간(실제 유리는 별도 지오메트리), 양쪽 기둥만 남긴다
-  c.fillStyle = '#2b2b2c'; c.fillRect(0.25 * PX, Y(GROUND_FLOOR - 0.05), cw - 0.5 * PX, (GROUND_FLOOR - 0.05) * PX);
-  r.fillStyle = '#606060'; r.fillRect(0.25 * PX, Y(GROUND_FLOOR - 0.05), cw - 0.5 * PX, (GROUND_FLOOR - 0.05) * PX);
-
-  // 창
-  const nWin = Math.max(1, Math.round((w - 0.8) / rr.range(2.0, 3.2)));
-  const winW = Math.min(2.4, (w - 0.8) / nWin - 0.45);
-  const lit = [];
-  for (let f = 0; f < floors; f++) {
-    const fy = GROUND_FLOOR + f * FLOOR_H;
-    const signFloor = f === 0 && rr.chance(0.55) ? rr.pick(WINDOW_SIGNS) : null;
-    for (let i = 0; i < nWin; i++) {
-      const xc = 0.4 + (i + 0.5) * ((w - 0.8) / nWin);
-      const x0 = (xc - winW / 2) * PX, wpx = winW * PX;
-      const y0 = Y(fy + 2.35), hpx = 1.45 * PX;
-      const isLit = rr.chance(0.42);
-      const warm = rr.chance(0.7);
-      // 프레임(알루미늄)
-      c.fillStyle = '#a7aaad'; c.fillRect(x0 - 3, y0 - 3, wpx + 6, hpx + 6);
-      h.fillStyle = '#c8c8c8'; h.fillRect(x0 - 3, y0 - 3, wpx + 6, hpx + 6);
-      // 유리: 어두운 청회색 + 위쪽 하늘 반사 그라데이션
-      const g = c.createLinearGradient(0, y0, 0, y0 + hpx);
-      g.addColorStop(0, '#2c3540'); g.addColorStop(1, '#11161c');
-      c.fillStyle = g; c.fillRect(x0, y0, wpx, hpx);
-      h.fillStyle = '#5a5a5a'; h.fillRect(x0, y0, wpx, hpx);
-      r.fillStyle = '#101010'; r.fillRect(x0, y0, wpx, hpx);
-      if (isLit) {
-        const base = warm ? [255, 196, 120] : [214, 236, 255];
-        const kb = rr.range(0.55, 1.0);
-        const eg = e.createLinearGradient(0, y0, 0, y0 + hpx);
-        eg.addColorStop(0, `rgb(${base[0] * kb | 0},${base[1] * kb | 0},${base[2] * kb | 0})`);
-        eg.addColorStop(1, `rgb(${base[0] * kb * 0.45 | 0},${base[1] * kb * 0.42 | 0},${base[2] * kb * 0.4 | 0})`);
-        e.fillStyle = eg; e.fillRect(x0, y0, wpx, hpx);
-        // 커튼/블라인드: 일부를 가린다
-        const mode = rr.int(0, 2);
-        if (mode === 0) {
-          const cov = rr.range(0.2, 0.5) * wpx;
-          e.fillStyle = 'rgba(40,20,10,0.65)'; e.fillRect(x0, y0, cov, hpx); e.fillRect(x0 + wpx - cov * 0.7, y0, cov * 0.7, hpx);
-        } else if (mode === 1) {
-          e.fillStyle = 'rgba(0,0,0,0.35)';
-          for (let yy = y0; yy < y0 + hpx; yy += 4) e.fillRect(x0, yy, wpx, 1.6);
-        }
-        // 실내 형광등 반점과 그림자 실루엣
-        e.fillStyle = 'rgba(255,255,255,0.35)'; e.fillRect(x0 + wpx * 0.3, y0 + 2, wpx * 0.4, 3);
-        if (rr.chance(0.3)) { e.fillStyle = 'rgba(0,0,0,0.5)'; e.fillRect(x0 + rr.range(0.1, 0.7) * wpx, y0 + hpx * 0.45, wpx * 0.08, hpx * 0.55); }
-        lit.push({ x: xc, y: fy + 1.6, warm });
-      }
-      // 창살(방범창)
-      if (f === 0 && rr.chance(0.5)) {
-        c.strokeStyle = '#2a2b2d'; c.lineWidth = 2; e.strokeStyle = '#000'; e.lineWidth = 2;
-        for (let xx = x0 + 10; xx < x0 + wpx; xx += 12) { c.beginPath(); c.moveTo(xx, y0); c.lineTo(xx, y0 + hpx); c.stroke(); e.beginPath(); e.moveTo(xx, y0); e.lineTo(xx, y0 + hpx); e.stroke(); }
-      }
-      // 중간 문틀
-      c.fillStyle = '#9b9ea1'; c.fillRect(x0 + wpx / 2 - 2, y0, 4, hpx);
-      e.fillStyle = '#000'; e.fillRect(x0 + wpx / 2 - 2, y0, 4, hpx);
-      // 창 유리의 시트 글자(2층 업종 표기)
-      if (signFloor && i === 0) {
-        const fs = Math.min(hpx * 0.62, (wpx * 1.6) / signFloor.length);
-        for (const ctx2 of [c, e]) {
-          ctx2.font = `${fs}px "Black Han Sans", sans-serif`; ctx2.textAlign = 'center'; ctx2.textBaseline = 'middle';
-          ctx2.fillStyle = ctx2 === c ? '#d8352a' : (isLit ? '#ff3a2a' : '#4a0905');
-          ctx2.fillText(signFloor, x0 + wpx / 2, y0 + hpx / 2, wpx * 0.95);
-        }
-      }
-      // 창 아래 빗물 얼룩
-      const sg = c.createLinearGradient(0, y0 + hpx, 0, y0 + hpx + rr.range(0.6, 1.8) * PX);
-      sg.addColorStop(0, 'rgba(20,18,15,0.35)'); sg.addColorStop(1, 'rgba(20,18,15,0)');
-      c.fillStyle = sg; c.fillRect(x0 + wpx * 0.05, y0 + hpx + 4, wpx * 0.9, 1.8 * PX);
-    }
-  }
-  // 전체 오염: 위에서 흘러내린 얼룩, 바닥 쪽 튀김 얼룩
-  for (let i = 0; i < w * 3; i++) {
-    const x = rr.next() * cw, len = rr.range(0.5, 4) * PX;
-    const sg = c.createLinearGradient(0, 0, 0, len);
-    sg.addColorStop(0, 'rgba(15,15,12,0.25)'); sg.addColorStop(1, 'rgba(15,15,12,0)');
-    c.fillStyle = sg; c.fillRect(x, 0.2 * PX, rr.range(2, 8), len);
-  }
-  const bg = c.createLinearGradient(0, ch - 1.0 * PX, 0, ch);
-  bg.addColorStop(0, 'rgba(10,10,10,0)'); bg.addColorStop(1, 'rgba(10,10,10,0.55)');
-  c.fillStyle = bg; c.fillRect(0, ch - 1.0 * PX, cw, PX);
-  noiseFill(r, cw, ch, cw * ch * 0.04, 2, 0.25, rr);
-
-  return {
-    map: tex(col), emissiveMap: tex(emi), roughnessMap: tex(rou, { srgb: false }),
-    normalMap: tex(heightToNormal(hei, 2.2), { srgb: false }), height: H, lit,
-  };
-}
-
-function plainWallMaterial(style, rr) {
-  const cw = 256, ch = 256;
-  const col = canvas(cw, ch);
-  const c = col.getContext('2d');
-  c.fillStyle = style.kind === 'paint' ? style.base : '#8a867f'; c.fillRect(0, 0, cw, ch);
-  noiseFill(c, cw, ch, 9000, 2, 0.08, rr);
-  for (let i = 0; i < 20; i++) {
-    const x = rr.next() * cw;
-    const g = c.createLinearGradient(0, 0, 0, ch);
-    g.addColorStop(0, 'rgba(10,10,10,0.25)'); g.addColorStop(1, 'rgba(10,10,10,0)');
-    c.fillStyle = g; c.fillRect(x, 0, rr.range(3, 12), ch * rr.range(0.3, 1));
-  }
-  const t = tex(col, { repeat: true });
-  t.repeat.set(2, 3);
-  return new THREE.MeshStandardMaterial({ map: t, roughness: 0.72, metalness: 0 });
-}
 
 const SHOPS = [
   { name: '모아24', type: 'store', bg: '#0e7c6c', fg: '#ffffff', sub: '24 HOURS', light: 0xe9fff8 },
@@ -269,44 +118,210 @@ const VERTICAL_SIGNS = [
   { text: '여관', bg: '#2a0606', fg: '#ff3b2f', edge: '#ffb547' },
 ];
 
-function fasciaTexture(shop, wMeters) {
-  const cw = Math.min(2048, Math.round(wMeters * 110)), ch = 96;
-  const c = canvas(cw, ch);
-  const x = c.getContext('2d');
-  x.fillStyle = shop.bg; x.fillRect(0, 0, cw, ch);
-  const g = x.createLinearGradient(0, 0, 0, ch);
-  g.addColorStop(0, 'rgba(255,255,255,0.10)'); g.addColorStop(0.5, 'rgba(255,255,255,0)'); g.addColorStop(1, 'rgba(0,0,0,0.18)');
-  x.fillStyle = g; x.fillRect(0, 0, cw, ch);
-  x.fillStyle = shop.fg; x.textBaseline = 'middle';
-  x.font = `66px "Black Han Sans", sans-serif`; x.textAlign = 'left';
-  const nameW = Math.min(cw * 0.62, x.measureText(shop.name).width);
-  x.fillText(shop.name, 22, ch * 0.54, cw * 0.62);
-  x.font = `30px "Do Hyeon", sans-serif`; x.globalAlpha = 0.85;
-  x.fillText(shop.sub, 22 + nameW + 26, ch * 0.56, cw - nameW - 60);
-  x.globalAlpha = 1;
-  x.strokeStyle = 'rgba(0,0,0,0.5)'; x.lineWidth = 6; x.strokeRect(0, 0, cw, ch);
-  return tex(c);
+export function hashStr(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
 }
 
-function verticalSignTexture(sign) {
+/** 호환용(비어 있음): 밤 밝기는 이제 셰이더가 uCityLights 로 직접 계산한다. */
+export const nightMats = new Set();
+
+// ---- 정수 해시: shaders.js 의 bHash 와 비트 단위로 같다 ----
+function pcg(v) {
+  const s = (Math.imul(v >>> 0, 747796405) + 2891336453) >>> 0;
+  const w = Math.imul(((s >>> ((s >>> 28) + 4)) ^ s) >>> 0, 277803737) >>> 0;
+  return ((w >>> 22) ^ w) >>> 0;
+}
+export function bhash(a, b, c) {
+  return (pcg((a ^ pcg((b ^ pcg(c >>> 0)) >>> 0)) >>> 0) >>> 8) / 16777216;
+}
+
+// =============================================================================================
+// 공유 텍스처(한 번만 만든다)
+// =============================================================================================
+const SWATCH_PX = 512;            // 벽 견본 해상도(× textureScale). 약 9 m → 57 px/m
+const SIDE_PX = 256;              // 측벽 견본(5 m)
+const SIDE_M = 5;
+const ATLAS_W = 2048;             // 간판 아틀라스 폭(설계 px, × textureScale)
+const ATLAS_PAD = 4;
+const FASCIA_PXM = 110;           // 가로 간판 px/m (예전과 같음)
+const FASCIA_H = 96;
+const FASCIA_EDGE = 12;           // 오른쪽 테두리 조각(왼쪽 가장자리를 뒤집어 쓴다)
+const WORD_W = 256, WORD_H = 64, WORD_FONT = 48;
+const INT_W = 512, INT_H = 256;
+
+/** 스타일별 벽 견본 크기(m): 타일 주기의 정수배로 맞춰 이음매 없이 반복 */
+function swatchMeters(st) {
+  if (st.kind === 'paint') return [9, 9];
+  const offset = st.kind === 'brick' || st.tw > st.th;
+  const py = offset ? st.th * 2 : st.th;
+  return [Math.round(9 / st.tw) * st.tw, Math.round(9 / py) * py];
+}
+
+/** 파사드 벽 견본(색 + 높이). 예전 facadeTextures 의 벽 바탕과 같은 그리기(이음매 없이 감싼다). */
+function drawWallSwatch(c, h, st, N, rr) {
+  const [Mx, My] = swatchMeters(st);
+  const sx = N / Mx, sy = N / My;
+  c.fillStyle = st.base; c.fillRect(0, 0, N, N);
+  h.fillStyle = '#808080'; h.fillRect(0, 0, N, N);
+  if (st.kind === 'tile' || st.kind === 'brick') {
+    const offset = st.kind === 'brick' || st.tw > st.th;
+    const cols = Math.round(Mx / st.tw), rows = Math.round(My / st.th);
+    const tw = N / cols, th = N / rows;
+    const insX = (0.6 / PX) * sx, insY = (0.6 / PX) * sy;
+    for (let r = 0; r < rows; r++) {
+      const off = offset ? (r % 2) * tw * 0.5 : 0;
+      for (let k = 0; k < cols; k++) {
+        c.fillStyle = rr.pick(st.tint);
+        c.globalAlpha = 0.55 + 0.45 * rr.next();
+        const x = k * tw - off;
+        for (const dx of [0, N]) {
+          const xx = x + dx;
+          if (xx < N && xx + tw > 0) c.fillRect(xx + insX, r * th + insY, tw - 2 * insX, th - 2 * insY);
+        }
+        c.globalAlpha = 1;
+      }
+    }
+    const lw = Math.max(1, (sx + sy) / 2 / PX);
+    c.strokeStyle = st.grout; h.strokeStyle = '#404040'; c.lineWidth = h.lineWidth = lw;
+    for (let r = 0; r <= rows; r++) {
+      const y = r * th;
+      for (const g of [c, h]) { g.beginPath(); g.moveTo(0, y); g.lineTo(N, y); g.stroke(); }
+    }
+    for (let r = 0; r < rows; r++) {
+      const off = offset ? (r % 2) * tw * 0.5 : 0;
+      for (let k = -1; k <= cols + 1; k++) {
+        const x = k * tw - off;
+        if (x < -lw || x > N + lw) continue;
+        for (const g of [c, h]) { g.beginPath(); g.moveTo(x, r * th); g.lineTo(x, (r + 1) * th); g.stroke(); }
+      }
+    }
+  } else {
+    // 칠: 2 px(예전 기준) 점 잡티, 감싸 그리기
+    const n = Math.round(0.05 * PX * PX * Mx * My);
+    const s = 2 / PX * sx;
+    for (let i = 0; i < n; i++) {
+      const v = rr.next() < 0.5 ? 0 : 255;
+      c.fillStyle = `rgba(${v},${v},${v},${0.06 * rr.next()})`;
+      const x = rr.next() * N, y = rr.next() * N;
+      c.fillRect(x, y, s, s);
+      if (x + s > N) c.fillRect(x - N, y, s, s);
+      if (y + s > N) c.fillRect(x, y - N, s, s);
+    }
+  }
+}
+
+/** 측벽 견본(예전 plainWallMaterial 과 같은 그리기) */
+function drawSideSwatch(c, st, N, rr) {
+  const k = N / 256;
+  c.save();
+  c.scale(k, k);
+  c.fillStyle = st.kind === 'paint' ? st.base : '#8a867f'; c.fillRect(0, 0, 256, 256);
+  noiseFill(c, 256, 256, 9000, 2, 0.08, rr);
+  for (let i = 0; i < 20; i++) {
+    const x = rr.next() * 256;
+    const g = c.createLinearGradient(0, 0, 0, 256);
+    g.addColorStop(0, 'rgba(10,10,10,0.25)'); g.addColorStop(1, 'rgba(10,10,10,0)');
+    c.fillStyle = g; c.fillRect(x, 0, rr.range(3, 12), 256 * rr.range(0.3, 1));
+  }
+  c.restore();
+}
+
+/** 셔터(색 + 높이), 설계 256 px */
+function drawShutter(x, h, N, rr) {
+  const k = N / 256;
+  x.save(); h.save();
+  x.scale(k, k); h.scale(k, k);
+  x.fillStyle = '#7b7f84'; x.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 8) {
+    const g = h.createLinearGradient(0, y, 0, y + 8);
+    g.addColorStop(0, '#202020'); g.addColorStop(0.5, '#e0e0e0'); g.addColorStop(1, '#202020');
+    h.fillStyle = g; h.fillRect(0, y, 256, 8);
+    x.fillStyle = `rgba(0,0,0,${0.08 + 0.1 * rr.next()})`; x.fillRect(0, y + 6, 256, 2);
+  }
+  noiseFill(x, 256, 256, 4000, 2, 0.15, rr);
+  for (let i = 0; i < 8; i++) { x.fillStyle = 'rgba(110,60,30,0.18)'; x.fillRect(rr.next() * 256, 256 * rr.range(0.6, 1), rr.range(10, 40), 256); }
+  x.restore(); h.restore();
+}
+
+/** 캔버스들 → DataArrayTexture. 행을 뒤집어 v = 0 이 캔버스 아래(CanvasTexture 와 같은 방향)가 되게 한다.
+ *  alphaFrom: 레이어별 알파로 쓸 캔버스(빨강 채널), 없으면 원래 알파 */
+function arrayTexture(layers, W, H, { srgb, alphaFrom = null, aniso = 8, repeat = false }) {
+  const data = new Uint8Array(W * H * 4 * layers.length);
+  const row = W * 4;
+  layers.forEach((cv, li) => {
+    const src = cv.getContext('2d').getImageData(0, 0, W, H).data;
+    const al = alphaFrom && alphaFrom[li] ? alphaFrom[li].getContext('2d').getImageData(0, 0, W, H).data : null;
+    const base = li * W * H * 4;
+    for (let y = 0; y < H; y++) {
+      const so = y * row, dO = base + (H - 1 - y) * row;
+      if (!al) { data.set(src.subarray(so, so + row), dO); continue; }
+      for (let x = 0; x < row; x += 4) {
+        data[dO + x] = src[so + x]; data[dO + x + 1] = src[so + x + 1]; data[dO + x + 2] = src[so + x + 2];
+        data[dO + x + 3] = al[so + x];
+      }
+    }
+  });
+  const t = new THREE.DataArrayTexture(data, W, H, layers.length);
+  t.format = THREE.RGBAFormat;
+  t.type = THREE.UnsignedByteType;
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.wrapS = t.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  t.anisotropy = aniso;
+  t.needsUpdate = true;
+  return t;
+}
+
+// ---- 간판 그리기(예전 함수와 같은 모양, 아틀라스 칸 원점 기준) ----
+function measureFascia(m, shop) {
+  m.font = `66px "Black Han Sans", sans-serif`;
+  const nameW = m.measureText(shop.name).width;
+  m.font = `30px "Do Hyeon", sans-serif`;
+  const subW = m.measureText(shop.sub).width;
+  return { nameW, subW, w: Math.ceil(22 + nameW + 26 + subW + 14) };
+}
+/** 가로 간판 글자 블록: 왼쪽·위·아래 테두리까지. 오른쪽 테두리는 왼쪽 가장자리를 뒤집은 조각이 맡는다. */
+function drawFasciaBlock(x, shop, f) {
+  const cw = f.w, ch = FASCIA_H;
+  x.save();
+  x.beginPath(); x.rect(0, 0, cw + ATLAS_PAD, ch); x.clip();
+  x.fillStyle = shop.bg; x.fillRect(0, 0, cw + ATLAS_PAD, ch);
+  const g = x.createLinearGradient(0, 0, 0, ch);
+  g.addColorStop(0, 'rgba(255,255,255,0.10)'); g.addColorStop(0.5, 'rgba(255,255,255,0)'); g.addColorStop(1, 'rgba(0,0,0,0.18)');
+  x.fillStyle = g; x.fillRect(0, 0, cw + ATLAS_PAD, ch);
+  x.fillStyle = shop.fg; x.textBaseline = 'middle';
+  x.font = `66px "Black Han Sans", sans-serif`; x.textAlign = 'left';
+  x.fillText(shop.name, 22, ch * 0.54);
+  x.font = `30px "Do Hyeon", sans-serif`; x.globalAlpha = 0.85;
+  x.fillText(shop.sub, 22 + f.nameW + 26, ch * 0.56);
+  x.globalAlpha = 1;
+  x.strokeStyle = 'rgba(0,0,0,0.5)'; x.lineWidth = 6; x.strokeRect(0, 0, cw + 40, ch);
+  x.restore();
+}
+function vsignHeight(text) { return Math.max(256, [...text].length * 110 + 60); }
+function drawVerticalSign(x, sign) {
   const chars = [...sign.text];
-  const cw = 128, ch = Math.max(256, chars.length * 110 + 60);
-  const c = canvas(cw, ch);
-  const x = c.getContext('2d');
-  x.fillStyle = sign.bg; x.fillRect(0, 0, cw, ch);
+  const cw = 128, ch = vsignHeight(sign.text);
+  x.save();
+  x.beginPath(); x.rect(-ATLAS_PAD / 2, -ATLAS_PAD / 2, cw + ATLAS_PAD, ch + ATLAS_PAD); x.clip();
+  x.fillStyle = sign.bg; x.fillRect(-ATLAS_PAD / 2, -ATLAS_PAD / 2, cw + ATLAS_PAD, ch + ATLAS_PAD);
   x.strokeStyle = sign.edge; x.lineWidth = 7; x.strokeRect(6, 6, cw - 12, ch - 12);
   x.fillStyle = sign.fg; x.textAlign = 'center'; x.textBaseline = 'middle';
   const fs = Math.min(96, (ch - 60) / chars.length * 0.92);
   x.font = `${fs}px "Black Han Sans", sans-serif`;
   chars.forEach((ch1, i) => x.fillText(ch1, cw / 2, 30 + (i + 0.5) * ((ch - 60) / chars.length), cw - 24));
-  return { t: tex(c), h: ch / cw };
+  x.restore();
 }
+function boardSign(shop) { return { text: shop.name.replace(/\s/g, '').slice(0, 4), bg: shop.bg, fg: shop.fg, edge: shop.fg }; }
 
+// ---- 상점 실내 텍스처(예전과 같은 그리기) ----
 /** 뒷벽: 업종별 벽면(선반·메뉴판·세탁기). 사람·테이블은 중간 레이어에. */
-function backWallTexture(shop, rr) {
-  const cw = 512, ch = 256;
-  const c = canvas(cw, ch);
-  const x = c.getContext('2d');
+function backWallTexture(x, shop, rr) {
+  const cw = INT_W, ch = INT_H;
   const warm = ['food', 'bar', 'cafe'].includes(shop.type);
   x.fillStyle = warm ? '#b98a5e' : '#d9dbd6'; x.fillRect(0, 0, cw, ch);
   if (warm) {
@@ -337,13 +352,10 @@ function backWallTexture(shop, rr) {
     }
     if (shop.type === 'pharmacy') { x.fillStyle = '#16a34a'; x.fillRect(cw / 2 - 14, 4, 28, 70); x.fillRect(cw / 2 - 35, 25, 70, 28); }
   }
-  return tex(c);
 }
 /** 중간 레이어(알파): 진열대 곤돌라, 테이블과 앉은 사람, 카운터. */
-function midLayerTexture(shop, rr) {
-  const cw = 512, ch = 256;
-  const c = canvas(cw, ch);
-  const x = c.getContext('2d');
+function midLayerTexture(x, shop, rr) {
+  const cw = INT_W, ch = INT_H;
   if (shop.type === 'store' || shop.type === 'pharmacy') {
     for (const [x0, x1] of [[20, 230], [290, 490]]) {
       x.fillStyle = '#9a9c98'; x.fillRect(x0, ch - 120, x1 - x0, 120);
@@ -375,14 +387,10 @@ function midLayerTexture(shop, rr) {
     x.fillStyle = '#7d7f7c'; x.fillRect(cw * 0.25, ch - 90, cw * 0.5, 90);                    // 카운터
     x.fillStyle = '#2b2d30'; x.fillRect(cw * 0.42, ch - 125, 60, 36);                         // 모니터
   }
-  const t = tex(c);
-  return t;
 }
 /** 유리 시트지: 상호, 영업시간, 손잡이 쪽 문구. */
-function glassDecalTexture(shop, rr) {
-  const cw = 512, ch = 256;
-  const c = canvas(cw, ch);
-  const x = c.getContext('2d');
+function glassDecalTexture(x, shop, rr) {
+  const cw = INT_W, ch = INT_H;
   x.fillStyle = 'rgba(255,255,255,0.9)'; x.textAlign = 'center';
   x.font = '22px "Do Hyeon", sans-serif';
   x.fillText(shop.sub, cw * 0.27, ch * 0.62);
@@ -390,278 +398,373 @@ function glassDecalTexture(shop, rr) {
   x.fillText(rr.chance(0.5) ? '영업시간 10:00 - 02:00' : '연중무휴 24시간', cw * 0.27, ch * 0.70);
   x.fillStyle = 'rgba(255,255,255,0.75)'; x.fillRect(cw * 0.56, ch * 0.5, 50, 18);
   x.fillStyle = 'rgba(20,20,20,0.9)'; x.font = '14px "Do Hyeon", sans-serif'; x.fillText('당기세요', cw * 0.56 + 25, ch * 0.5 + 14);
-  return tex(c);
 }
 
-const INTERIOR_VS = /* glsl */`
-  varying vec3 vP; varying vec3 vD; varying vec2 vUv; varying vec3 vWorldPos;
-  void main(){
-    vec3 camL = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz;
-    vP = position; vD = position - camL; vUv = uv;
-    vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-  }`;
-const INTERIOR_FS = /* glsl */`
-  #include <bpFogPars>
-  uniform vec2 uSize; uniform float uDepth; uniform float uMidZ; uniform vec3 uLight; uniform float uBright; uniform float uWarm;
-  uniform sampler2D tBack; uniform sampler2D tMid; uniform sampler2D tGlass;
-  varying vec3 vP; varying vec3 vD; varying vec2 vUv; varying vec3 vWorldPos;
-  float ih(vec2 p){ return fract(sin(dot(p, vec2(41.3, 289.1))) * 15731.743); }
-  void main(){
-    vec3 d = normalize(vD); vec3 p = vP;
-    vec2 hs = uSize * 0.5;
-    float tx = ((d.x > 0.0 ? hs.x : -hs.x) - p.x) / d.x;
-    float ty = ((d.y > 0.0 ? hs.y : -hs.y) - p.y) / d.y;
-    float tz = (-uDepth - p.z) / min(d.z, -1e-4);
-    float t = min(min(tx, ty), tz);
-    vec3 h = p + d * t;
-    float depthK = clamp(-h.z / uDepth, 0.0, 1.0);
-    vec3 col;
-    if (t == tz) {
-      col = texture2D(tBack, vec2(h.x / uSize.x + 0.5, h.y / uSize.y + 0.5)).rgb;
-    } else if (t == ty && d.y < 0.0) {
-      vec2 g = floor(h.xz * 2.2);
-      float chk = mod(g.x + g.y, 2.0);
-      col = mix(vec3(0.62, 0.6, 0.56), vec3(0.5, 0.48, 0.45), chk) * mix(0.9, 1.0, ih(g));
-      // 천장 조명이 바닥 광택에 비친다
-      float strip = smoothstep(0.1, 0.0, abs(fract(-h.z * 0.75) - 0.5)) * smoothstep(hs.x * 0.6, hs.x * 0.3, abs(h.x));
-      col += vec3(1.0) * strip * 0.6;
-    } else if (t == ty) {
-      col = vec3(0.32);
-      float panel = step(abs(fract(-h.z * 0.75) - 0.5), 0.11) * step(abs(h.x), hs.x * 0.55);
-      col += vec3(5.0) * panel;
-    } else {
-      col = texture2D(tBack, vec2(fract(-h.z / uDepth * 0.7 + (d.x > 0.0 ? 0.3 : 0.0)), h.y / uSize.y + 0.5)).rgb * 0.78;
-    }
-    // 중간 레이어
-    float tm = (-uMidZ - p.z) / min(d.z, -1e-4);
-    if (tm < t) {
-      vec3 hm = p + d * tm;
-      vec2 mu = vec2(hm.x / uSize.x + 0.5, hm.y / uSize.y + 0.5);
-      vec4 m = texture2D(tMid, mu);
-      if (m.a > 0.5 && mu.x > 0.0 && mu.x < 1.0) { col = m.rgb; depthK = uMidZ / uDepth; }
-    }
-    // 실내 조명: 천장에 가까울수록 밝고, 구석은 어둡다
-    float occl = smoothstep(0.0, 0.6, hs.x - abs(h.x)) * 0.35 + 0.65;
-    occl *= mix(1.0, 0.72, depthK) * mix(0.75, 1.05, clamp((h.y + hs.y) / uSize.y, 0.0, 1.0));
-    col *= uLight * uBright * occl;
-    // 유리: 프레넬 반사(밤 거리의 어두운 반영) + 얼룩 + 시트지
-    float F = 0.04 + 0.96 * pow(1.0 - abs(d.z), 5.0);
-    vec3 refl = vec3(0.018, 0.02, 0.026) + vec3(0.06, 0.04, 0.025) * smoothstep(0.3, 0.9, vUv.y);
-    col = mix(col, refl, F);
-    float smudge = ih(floor(vUv * vec2(60.0, 30.0)));
-    col *= 0.93 + 0.07 * smudge;
-    vec4 gd = texture2D(tGlass, vUv);
-    col = mix(col, gd.rgb * uLight * 0.9, gd.a * 0.85);
-    gl_FragColor = vec4(bpApplyFog(col, vWorldPos), 1.0);
-  }`;
-
-function makeInterior(w, h, shop, rr) {
-  const mat = new THREE.ShaderMaterial({
-    uniforms: ({
-      uSize: { value: new THREE.Vector2(w, h) }, uDepth: { value: rr.range(3.5, 5.5) }, uMidZ: { value: rr.range(1.4, 2.2) },
-      uLight: { value: new THREE.Color(shop.light) }, uBright: { value: rr.range(0.75, 1.05) }, uWarm: { value: 0 },
-      tBack: { value: null }, tMid: { value: null }, tGlass: { value: null },
-    }),
-    vertexShader: INTERIOR_VS, fragmentShader: INTERIOR_FS,
-  });
-  const tx = cached('int:' + shop.name, () => ({ b: backWallTexture(shop, rng(hashStr(shop.name))), m: midLayerTexture(shop, rng(hashStr(shop.name) + 1)), g: glassDecalTexture(shop, rng(hashStr(shop.name) + 2)) }));
-  mat.uniforms.tBack.value = tx.b;
-  mat.uniforms.tMid.value = tx.m;
-  mat.uniforms.tGlass.value = tx.g;
-  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
-}
-
-function shutterTexture(rr) {
-  const cw = 256, ch = 256;
-  const c = canvas(cw, ch), hc = canvas(cw, ch);
-  const x = c.getContext('2d'), h = hc.getContext('2d');
-  x.fillStyle = '#7b7f84'; x.fillRect(0, 0, cw, ch);
-  for (let y = 0; y < ch; y += 8) {
-    const g = h.createLinearGradient(0, y, 0, y + 8);
-    g.addColorStop(0, '#202020'); g.addColorStop(0.5, '#e0e0e0'); g.addColorStop(1, '#202020');
-    h.fillStyle = g; h.fillRect(0, y, cw, 8);
-    x.fillStyle = `rgba(0,0,0,${0.08 + 0.1 * rr.next()})`; x.fillRect(0, y + 6, cw, 2);
+/** 선반 채우기(높이 내림차순), 설계 px. 반환: {h, rects} */
+function packShelves(entries, W) {
+  const list = [...entries].sort((a, b) => b.h - a.h || b.w - a.w);
+  let x = ATLAS_PAD, y = ATLAS_PAD, rowH = 0;
+  for (const e of list) {
+    if (x + e.w + ATLAS_PAD > W) { x = ATLAS_PAD; y += rowH + ATLAS_PAD; rowH = 0; }
+    e.x = x; e.y = y;
+    x += e.w + ATLAS_PAD;
+    rowH = Math.max(rowH, e.h);
   }
-  noiseFill(x, cw, ch, 4000, 2, 0.15, rr);
-  // 녹 얼룩
-  for (let i = 0; i < 8; i++) { x.fillStyle = 'rgba(110,60,30,0.18)'; x.fillRect(rr.next() * cw, ch * rr.range(0.6, 1), rr.range(10, 40), ch); }
-  return { map: tex(c), normalMap: tex(heightToNormal(hc, 3), { srgb: false }) };
+  return y + rowH + ATLAS_PAD;
 }
 
-
-// ---------------------------------------------------------------------------------------------
-// Caches and shared materials
-// ---------------------------------------------------------------------------------------------
-const cache = new Map();
-function cached(key, make) {
-  let v = cache.get(key);
-  if (v === undefined) { v = make(); cache.set(key, v); }
-  return v;
-}
-export function hashStr(s) {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return h >>> 0;
-}
-
-/** 밤에만(또는 밤에 더) 빛나는 재질: {mat, base, min} — min은 낮의 밝기 비율 */
-export const nightMats = new Set();
-function night(mat, min) { nightMats.add({ mat, base: mat.emissiveIntensity, min }); return mat; }
-
-const M = {
-  roof: new THREE.MeshStandardMaterial({ color: 0x2f4a38, roughness: 0.55 }),
-  dark: new THREE.MeshStandardMaterial({ color: 0x1b1c1e, roughness: 0.5, metalness: 0.4 }),
-  frame: new THREE.MeshStandardMaterial({ color: 0x18191b, roughness: 0.35, metalness: 0.6 }),
-  ac: new THREE.MeshStandardMaterial({ color: 0xcfd0cc, roughness: 0.5 }),
-  grill: new THREE.MeshStandardMaterial({ color: 0x2a2b2c, roughness: 0.7 }),
-  gas: new THREE.MeshStandardMaterial({ color: 0xd9a514, roughness: 0.45, metalness: 0.2 }),
-  tank: new THREE.MeshStandardMaterial({ color: 0x9aa7ad, roughness: 0.5 }),
-  board: new THREE.MeshStandardMaterial({ color: 0xdedede, roughness: 0.4 }),
-  shutterBox: new THREE.MeshStandardMaterial({ color: 0x5d6064, roughness: 0.5, metalness: 0.6 }),
-  roofWin: null,
-};
-M.roofWin = night(new THREE.MeshStandardMaterial({ color: 0x000000, emissive: new THREE.Color(1.0, 0.72, 0.4), emissiveIntensity: 2.5 }), 0);
-const sideMats = WALL_STYLES.map((st, i) => plainWallMaterial(st, rng(900 + i)));
-let shutterMat = null;
-function getShutterMat() {
-  if (!shutterMat) { const st = shutterTexture(rng(77)); shutterMat = new THREE.MeshStandardMaterial({ ...st, roughness: 0.45, metalness: 0.7 }); }
-  return shutterMat;
-}
-
-function facadeMaterial(styleIdx, w, floors, variant) {
-  const wr = Math.round(w);
-  return cached(`fac:${styleIdx}:${wr}:${floors}:${variant}`, () => {
-    const f = facadeTextures(wr, floors, WALL_STYLES[styleIdx], rng(hashStr(`${styleIdx}:${wr}:${floors}:${variant}`)));
-    const mat = new THREE.MeshStandardMaterial({
-      map: f.map, normalMap: f.normalMap, roughnessMap: f.roughnessMap, emissiveMap: f.emissiveMap,
-      emissive: 0xffffff, emissiveIntensity: 1.5, roughness: 0.75, metalness: 0.0, envMapIntensity: 0.6,
-    });
-    night(mat, 0);
-    return { mat, height: f.height, lit: f.lit };
-  });
-}
-function fasciaMaterial(shop, w) {
-  const wr = Math.max(3, Math.round(w));
-  return cached(`fas:${shop.name}:${wr}`, () => {
-    const t = fasciaTexture(shop, wr);
-    return night(new THREE.MeshStandardMaterial({ map: t, emissiveMap: t, emissive: 0xffffff, emissiveIntensity: 2.8, roughness: 0.3 }), 0.25);
-  });
-}
-function vsignMaterial(sign, on) {
-  return cached(`vs:${sign.text}:${on}`, () => {
-    const vt = verticalSignTexture(sign);
-    return { mat: night(new THREE.MeshStandardMaterial({ map: vt.t, emissiveMap: vt.t, emissive: 0xffffff, emissiveIntensity: on ? 3.6 : 0.05, roughness: 0.3 }), 0.25), h: vt.h };
-  });
-}
-function boardMaterial(shop) {
-  return cached(`ab:${shop.name}`, () => {
-    const t = verticalSignTexture({ text: shop.name.replace(/\s/g, '').slice(0, 4), bg: shop.bg, fg: shop.fg, edge: shop.fg }).t;
-    return night(new THREE.MeshStandardMaterial({ map: t, emissiveMap: t, emissive: 0xffffff, emissiveIntensity: 1.4, roughness: 0.3 }), 0.2);
-  });
-}
-
-function mesh(geo, mat, x, y, z, ry = 0) {
-  const m = new THREE.Mesh(geo, mat);
-  m.position.set(x, y, z);
-  m.rotation.y = ry;
-  return m;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Building factory (로컬 좌표: 파사드가 +Z, z=0 평면, 폭은 x축, 원점 = 파사드 아래 중앙)
-// ---------------------------------------------------------------------------------------------
 /**
- * @param {number} w 폭(m) @param {number} floors 1층 위 층수 @param {{next:Function}} rr
- * @param {{depth?:number, closed?:boolean, signLeft?:boolean}} [opts]
- * @returns {{group: THREE.Group, height: number, depth: number, lights: any[], flicker: any[]}}
+ * 공유 텍스처 세트. 브라우저 전용(document·폰트 필요), 한 번만 부른다.
+ * @param {{textureScale?: number, anisotropy?: number}} q
  */
-export function makeBuilding(w, floors, rr, opts = {}) {
-  const g = new THREE.Group();
+export function createAssets(q = {}) {
+  const ts = Math.min(1, Math.max(0.25, q.textureScale || 1));
+  const aniso = q.anisotropy || 8;
+  const bytes = {};
+
+  // ---- 1) 파사드 벽 견본 6 + 셔터 1 (sRGB 텍스처: 선형 공간에서 걸러지고, 셰이더가 sRGB 로 되돌려 캔버스처럼 합성) ----
+  const N = Math.max(64, Math.round(SWATCH_PX * ts));
+  const wallCols = [], wallHs = [];
+  WALL_STYLES.forEach((st, i) => {
+    const c = canvas(N, N), h = canvas(N, N);
+    drawWallSwatch(c.getContext('2d'), h.getContext('2d'), st, N, rng(900 + i * 17));
+    wallCols.push(c); wallHs.push(h);
+  });
+  {
+    const c = canvas(N, N), h = canvas(N, N);
+    drawShutter(c.getContext('2d'), h.getContext('2d'), N, rng(77));
+    wallCols.push(c); wallHs.push(h);
+  }
+  const wall = arrayTexture(wallCols, N, N, { srgb: true, alphaFrom: wallHs, aniso, repeat: true });
+  wall.name = 'bld.wall';
+  bytes.wall = N * N * 4 * wallCols.length;
+  const swatchM = WALL_STYLES.map((st) => new THREE.Vector2(...swatchMeters(st)));
+
+  // ---- 2) 측벽 견본 6 (sRGB 텍스처) ----
+  const N2 = Math.max(32, Math.round(SIDE_PX * ts));
+  const sideCols = WALL_STYLES.map((st, i) => {
+    const c = canvas(N2, N2);
+    drawSideSwatch(c.getContext('2d'), st, N2, rng(900 + i));
+    return c;
+  });
+  const side = arrayTexture(sideCols, N2, N2, { srgb: true, aniso, repeat: true });
+  side.name = 'bld.side';
+  bytes.side = N2 * N2 * 4 * sideCols.length;
+
+  // ---- 3) 간판 아틀라스: 가로 간판 블록 · 돌출 간판 · 입간판 · 창 글자 ----
+  const m = canvas(8, 8).getContext('2d');
+  const entries = [];
+  const fascia = SHOPS.map((shop, i) => {
+    const f = measureFascia(m, shop);
+    const e = { kind: 'fascia', i, w: f.w + ATLAS_PAD, h: FASCIA_H, f };
+    entries.push(e);
+    return e;
+  });
+  const vsign = VERTICAL_SIGNS.map((s, i) => { const e = { kind: 'vsign', i, w: 128, h: vsignHeight(s.text), s }; entries.push(e); return e; });
+  const board = SHOPS.map((shop, i) => { const s = boardSign(shop); const e = { kind: 'board', i, w: 128, h: vsignHeight(s.text), s }; entries.push(e); return e; });
+  const words = WINDOW_SIGNS.map((t, i) => { const e = { kind: 'word', i, w: WORD_W, h: WORD_H, t }; entries.push(e); return e; });
+  const AH = Math.ceil(packShelves(entries, ATLAS_W) / 8) * 8;      // 2의 거듭제곱일 필요 없음(WebGL2)
+  const aw = Math.round(ATLAS_W * ts), ah = Math.round(AH * ts);
+  const ac = canvas(aw, ah);
+  const ax = ac.getContext('2d');
+  ax.scale(aw / ATLAS_W, ah / AH);
+  const wordA = new Float32Array(WINDOW_SIGNS.length), wordT = new Float32Array(WINDOW_SIGNS.length);
+  for (const e of entries) {
+    ax.save();
+    ax.translate(e.x, e.y);
+    if (e.kind === 'fascia') drawFasciaBlock(ax, SHOPS[e.i], e.f);
+    else if (e.kind === 'vsign' || e.kind === 'board') drawVerticalSign(ax, e.s);
+    else {
+      ax.font = `${WORD_FONT}px "Black Han Sans", sans-serif`; ax.textAlign = 'center'; ax.textBaseline = 'middle';
+      const tw = Math.min(WORD_W - 6, ax.measureText(e.t).width);
+      ax.fillStyle = '#ffffff';
+      ax.fillText(e.t, WORD_W / 2, WORD_H / 2, WORD_W - 6);
+      wordA[e.i] = tw / WORD_FONT;
+      wordT[e.i] = [...e.t].length;
+    }
+    ax.restore();
+  }
+  const atlas = tex(ac, { aniso });
+  atlas.name = 'bld.signs';
+  bytes.signs = aw * ah * 4;
+  // 설계 px 사각형 → UV (v0 = 아래)
+  const uvr = (x, y, w, h) => [x / ATLAS_W, 1 - (y + h) / AH, (x + w) / ATLAS_W, 1 - y / AH];
+  const signUv = {
+    fascia: fascia.map((e) => ({ uv: uvr(e.x, e.y, e.f.w, FASCIA_H), wm: e.f.w / FASCIA_PXM, edgeU: FASCIA_EDGE / ATLAS_W, fillU: (e.x + FASCIA_EDGE) / ATLAS_W })),
+    vsign: vsign.map((e) => ({ uv: uvr(e.x, e.y, 128, e.h), h: e.h / 128 })),
+    board: board.map((e) => ({ uv: uvr(e.x, e.y, 128, e.h), h: e.h / 128 })),
+  };
+  const wordRect = words.map((e) => new THREE.Vector4(...uvr(e.x, e.y, WORD_W, WORD_H)));
+
+  // ---- 4) 실내 배열: 상호 k → 3k 뒷벽, 3k+1 중간층, 3k+2 시트지 ----
+  const iw = Math.max(64, Math.round(INT_W * ts)), ih = Math.max(32, Math.round(INT_H * ts));
+  const intLayers = [];
+  for (const shop of SHOPS) {
+    const fns = [[backWallTexture, 0], [midLayerTexture, 1], [glassDecalTexture, 2]];
+    for (const [fn, k] of fns) {
+      const c = canvas(iw, ih);
+      const x = c.getContext('2d');
+      x.scale(iw / INT_W, ih / INT_H);
+      fn(x, shop, rng(hashStr(shop.name) + k));
+      intLayers.push(c);
+    }
+  }
+  const interior = arrayTexture(intLayers, iw, ih, { srgb: true, aniso });
+  interior.name = 'bld.interior';
+  bytes.interior = iw * ih * 4 * intLayers.length;
+
+  let total = 0;
+  for (const k of Object.keys(bytes)) { bytes[k] = Math.round(bytes[k] * 4 / 3); total += bytes[k]; }   // + 밉맵
+  bytes.total = total;
+  return {
+    wall, side, atlas, interior, swatchM, signUv, wordRect, wordA, wordT, bytes,
+    dispose() { for (const t of [wall, side, atlas, interior]) t.dispose(); },
+  };
+}
+
+// =============================================================================================
+// 타일 작성기
+// =============================================================================================
+export const SHELL_LAYOUT = [['position', 3], ['normal', 3], ['uv', 2], ['aA', 4], ['aB', 4], ['aMode', 1]];
+export const GLASS_LAYOUT = [['position', 3], ['aRoomC', 4], ['aRoomS', 4], ['aRoomL', 4], ['aRoomI', 1]];
+export function createWriters() {
+  return { shell: new GeoWriter(SHELL_LAYOUT, 8192), glass: new GeoWriter(GLASS_LAYOUT, 256) };
+}
+
+// 소품 재질(선형 색, 러프니스, 메탈니스)
+const lin = (hex) => new THREE.Color(hex);
+const P = {
+  roof: { c: lin(0x2f4a38), r: 0.55, m: 0 },
+  dark: { c: lin(0x1b1c1e), r: 0.5, m: 0.4 },
+  frame: { c: lin(0x18191b), r: 0.35, m: 0.6 },
+  ac: { c: lin(0xcfd0cc), r: 0.5, m: 0 },
+  grill: { c: lin(0x2a2b2c), r: 0.7, m: 0 },
+  gas: { c: lin(0xd9a514), r: 0.45, m: 0.2 },
+  tank: { c: lin(0x9aa7ad), r: 0.5, m: 0 },
+  board: { c: lin(0xdedede), r: 0.4, m: 0 },
+  shutterBox: { c: lin(0x5d6064), r: 0.5, m: 0.6 },
+};
+const ROOF_WIN = new THREE.Color(1.0, 0.72, 0.4).multiplyScalar(2.5);
+
+const _B = new THREE.Matrix4();
+const _L = new THREE.Matrix4();
+const _M = new THREE.Matrix4();
+const _E = new THREE.Euler();
+const _V = new THREE.Vector3();
+
+/**
+ * 필지 하나의 건물을 타일 작성기에 쓴다. 로컬 좌표: 파사드가 +Z(z = 0 평면), 폭은 x축, 원점 = 파사드 아래 중앙.
+ * 레벨 1(중경)은 작은 소품(창틀·실외기·가스관·안테나·입간판·돌출 간판 윗대)을 빼지만 rr 는 똑같이 소비한다.
+ * 그림자(외피 인덱스 앞쪽): 몸체·옥탑·물탱크·간판 몸통·셔터 상자·실외기·입간판. 창틀·가스관·안테나·간판 면은 드리우지 않는다.
+ * @param {{shell: GeoWriter, glass: GeoWriter}} W
+ * @param {{x:number, z:number, ry:number, w:number, floors:number, depth?:number, seed?:number, closed?:boolean, signLeft?:boolean, shopIdx?:number, signIdx?:number}} lot
+ * @param {number} level 0 | 1
+ * @param {{next:Function, range:Function, int:Function, pick:Function, chance:Function}} rr
+ * @param {ReturnType<typeof createAssets>} A
+ * @returns {{height:number, depth:number, lights:any[]}}
+ */
+export function makeBuilding(W, lot, level, rr, A) {
+  const w = lot.w, floors = lot.floors;
+  const S = W.shell, G = W.glass;
+  const full = level === 0;
   const styleIdx = Math.floor(rr.next() * WALL_STYLES.length);
-  const fac = facadeMaterial(styleIdx, w, floors, rr.int(0, 2));
-  const H = fac.height, D = opts.depth ?? 11;
-  const lights = [], flicker = [];
-  g.add(mesh(new THREE.PlaneGeometry(w, H), fac.mat, 0, H / 2, 0.005));
-  g.add(mesh(new THREE.BoxGeometry(w, H, D), sideMats[styleIdx], 0, H / 2, -D / 2));
-  const roof = mesh(new THREE.PlaneGeometry(w, D), M.roof, 0, H + 0.01, -D / 2);
-  roof.rotation.x = -Math.PI / 2;
-  g.add(roof);
+  const variant = rr.int(0, 2);
+  const H = GROUND_FLOOR + floors * FLOOR_H + 0.6, D = lot.depth ?? 11;
+  const lights = [];
+  const fseed = (Number.isFinite(lot.seed) ? hashStr('fac' + lot.seed + ':' + variant) : hashStr(`${styleIdx}:${Math.round(w)}:${floors}:${variant}`)) & 0xffffff;
+  const fr = rng(fseed);
+  const nWin = Math.max(1, Math.round((w - 0.8) / fr.range(2.0, 3.2)));
+  const winW = Math.min(2.4, (w - 0.8) / nWin - 0.45);
+  const signWord = fr.chance(0.55) ? fr.int(0, WINDOW_SIGNS.length - 1) : -1;
+
+  _B.makeRotationY(lot.ry).setPosition(lot.x, 0, lot.z);
+  const at = (x, y, z, ry = 0, rx = 0, rz = 0) => {
+    _E.set(rx, ry, rz);
+    _L.makeRotationFromEuler(_E).setPosition(x, y, z);
+    _M.multiplyMatrices(_B, _L);
+    S.setMatrix(_M);
+  };
+  const prop = (p) => { S.set('aMode', MODE.PROP).set('aA', p.c.r, p.c.g, p.c.b, p.r).set('aB', p.m, 0, 0, 0); };
+
+  // ---- 몸체: 앞 = 파사드, 옆·뒤 = 측벽, 위 = 옥상 (그림자 목록은 위 머리말) ----
+  S.cast = true;
+  at(0, 0, 0);
+  S.set('aMode', MODE.FACADE).set('aA', w, H, floors, nWin).set('aB', winW, fseed, signWord, styleIdx);
+  S.quadAxes(0, H / 2, 0, 1, 0, 0, 0, 1, 0, w, H, [0, 0, w, H]);
+  const ox = bhash(fseed, 3, 1), oy = bhash(fseed, 3, 2);
+  S.set('aMode', MODE.SIDE).set('aA', styleIdx, ox, oy, 0).set('aB', 0, 0, 0, 0);
+  S.quadAxes(-w / 2, H / 2, -D / 2, 0, 0, 1, 0, 1, 0, D, H, [0, 0, D, H]);
+  S.quadAxes(w / 2, H / 2, -D / 2, 0, 0, -1, 0, 1, 0, D, H, [0, 0, D, H]);
+  S.quadAxes(0, H / 2, -D, -1, 0, 0, 0, 1, 0, w, H, [0, 0, w, H]);
+  prop(P.roof);
+  S.quadAxes(0, H, -D / 2, 1, 0, 0, 0, 0, -1, w, D);
 
   const shopW = w - 0.6;
-  if (!opts.closed && rr.chance(0.8)) {
-    const shop = Number.isFinite(opts.shopIdx) ? SHOPS[opts.shopIdx % SHOPS.length] : rr.pick(SHOPS);
-    const it = makeInterior(shopW, 2.75, shop, rr);
-    it.position.set(0, 1.525, 0.03);
-    it.userData.noMerge = true;
-    g.add(it);
-    const fx = shopW * rr.range(-0.2, 0.2);
-    for (const [gw, gh, gx, gy] of [[shopW + 0.12, 0.08, 0, 2.92], [shopW + 0.12, 0.15, 0, 0.08], [0.07, 2.9, -shopW / 2, 1.45], [0.07, 2.9, shopW / 2, 1.45], [0.06, 2.75, fx, 1.5]]) {
-      g.add(mesh(new THREE.BoxGeometry(gw, gh, 0.1), M.frame, gx, gy, 0.05));
+  // 옛골은 1층 상가가 빽빽한 거리다: 닫힌 필지(district 22%)를 빼면 거의 다 영업한다
+  if (!lot.closed && rr.chance(0.92)) {
+    const shopIdx = Number.isFinite(lot.shopIdx) ? lot.shopIdx % SHOPS.length : Math.floor(rr.next() * SHOPS.length);
+    const shop = SHOPS[shopIdx];
+    const depth = rr.range(3.5, 5.5), midZ = rr.range(1.4, 2.2), bright = rr.range(0.75, 1.05);
+    // 유리 실내: 방 좌표계를 정점 속성으로
+    {
+      const c = lin(shop.light);
+      _V.set(0, 1.525, 0.03).applyMatrix4(_B);
+      G.set('aRoomC', _V.x, _V.y, _V.z, lot.ry).set('aRoomS', shopW, 2.75, depth, midZ).set('aRoomL', c.r, c.g, c.b, bright).set('aRoomI', shopIdx);
+      _M.copy(_B);
+      G.setMatrix(_M);
+      G.plane(0, 1.525, 0.03, shopW, 2.75);
     }
-    g.add(mesh(new THREE.BoxGeometry(shopW + 0.2, 0.86, 0.28), M.dark, 0, 3.38, 0.14));
-    const fm = fasciaMaterial(shop, shopW);
-    g.add(mesh(new THREE.PlaneGeometry(shopW + 0.2, 0.86), fm, 0, 3.38, 0.285));
-    if (rr.chance(0.18)) flicker.push(fm);
+    const fx = shopW * rr.range(-0.2, 0.2);
+    if (full) {
+      at(0, 0, 0);
+      S.cast = false;
+      prop(P.frame);
+      for (const [gw, gh, gx, gy] of [[shopW + 0.12, 0.08, 0, 2.92], [shopW + 0.12, 0.15, 0, 0.08], [0.07, 2.9, -shopW / 2, 1.45], [0.07, 2.9, shopW / 2, 1.45], [0.06, 2.75, fx, 1.5]]) {
+        S.box(gx, gy, 0.05, gw, gh, 0.1);
+      }
+    }
+    at(0, 0, 0);
+    S.cast = true;
+    prop(P.dark);
+    S.box(0, 3.38, 0.14, shopW + 0.2, 0.86, 0.28, 63 & ~32);
+    const flick = rr.chance(0.18) ? 1 + (fseed % 89) * 0.37 : 0;
+    S.cast = false;
+    fasciaQuads(S, A.signUv.fascia[shopIdx], shopW + 0.2, 0.86, 3.38, 0.285, 2.8, 0.25, flick);
     lights.push({ x: 0, y: 1.9, z: 1.4, color: new THREE.Color(shop.light), intensity: rr.range(2.5, 4.5), radius: 10, kind: 'sign' });
-    if (rr.chance(0.6)) {
-      const bm = boardMaterial(shop);
-      const bx = rr.range(-shopW / 3, shopW / 3), ry = rr.range(-0.4, 0.4);
-      const b = new THREE.Group();
-      b.add(mesh(new THREE.BoxGeometry(0.5, 1.0, 0.06), M.board, 0, 0.5, 0));
-      b.add(mesh(new THREE.PlaneGeometry(0.46, 0.94), bm, 0, 0.5, 0.031));
-      b.add(mesh(new THREE.PlaneGeometry(0.46, 0.94), bm, 0, 0.5, -0.031, Math.PI));
-      b.position.set(bx, 0, 0.8);
-      b.rotation.y = ry + Math.PI / 2;
-      g.add(b);
+    if (rr.chance(0.75)) {
+      const bx = rr.range(-shopW / 3, shopW / 3), bry = rr.range(-0.4, 0.4);
+      if (full) {
+        const b = A.signUv.board[shopIdx];
+        at(bx, 0, 0.8, bry + Math.PI / 2);
+        prop(P.board);
+        S.cast = true;                  // 입간판 몸통: 낮에 보도에 그림자가 보인다(같은 메시 → 그림자 삼각형만 조금 는다)
+        S.box(0, 0.5, 0, 0.5, 1.0, 0.06);
+        S.cast = false;
+        S.set('aMode', MODE.SIGN).set('aA', 1.4, 0.2, 0, 0).set('aB', 0, 0, 0, 0);
+        S.plane(0, 0.5, 0.031, 0.46, 0.94, b.uv);
+        at(bx, 0, 0.8, bry + Math.PI / 2);
+        _L.makeRotationY(Math.PI).setPosition(0, 0.5, -0.031);
+        _M.multiply(_L);
+        S.setMatrix(_M);
+        S.plane(0, 0, 0, 0.46, 0.94, b.uv);
+      }
     }
   } else {
-    g.add(mesh(new THREE.PlaneGeometry(shopW, 2.9), getShutterMat(), 0, 1.45, 0.02));
-    g.add(mesh(new THREE.BoxGeometry(shopW + 0.1, 0.4, 0.35), M.shutterBox, 0, 3.1, 0.17));
+    at(0, 0, 0);
+    S.cast = false;
+    S.set('aMode', MODE.SHUTTER).set('aA', 0, 0, 0, 0).set('aB', 0, 0, 0, 0);
+    S.plane(0, 1.45, 0.02, shopW, 2.9);
+    S.cast = true;
+    prop(P.shutterBox);
+    S.box(0, 3.1, 0.17, shopW + 0.1, 0.4, 0.35, 63 & ~32);
   }
 
-  if (floors >= 2 && rr.chance(0.75)) {
-    const s = Number.isFinite(opts.signIdx) ? VERTICAL_SIGNS[opts.signIdx % VERTICAL_SIGNS.length] : rr.pick(VERTICAL_SIGNS);
+  if (floors >= 2 && rr.chance(0.85)) {
+    const si = Number.isFinite(lot.signIdx) ? lot.signIdx % VERTICAL_SIGNS.length : Math.floor(rr.next() * VERTICAL_SIGNS.length);
+    const s = VERTICAL_SIGNS[si];
     const on = rr.chance(0.88);
-    const vs = vsignMaterial(s, on);
+    const vs = A.signUv.vsign[si];
     const sw = 0.72, sh = Math.min(sw * vs.h, (floors - 0.4) * FLOOR_H);
-    const xEdge = (opts.signLeft ? -1 : 1) * (w / 2 - 0.5);
+    const xEdge = (lot.signLeft ? -1 : 1) * (w / 2 - 0.5);
     const y = GROUND_FLOOR + 0.6 + sh / 2;
-    g.add(mesh(new THREE.BoxGeometry(0.2, sh, sw), M.dark, xEdge, y, sw / 2 + 0.12));
-    g.add(mesh(new THREE.PlaneGeometry(sw, sh), vs.mat, xEdge + 0.101, y, sw / 2 + 0.12, Math.PI / 2));
-    g.add(mesh(new THREE.PlaneGeometry(sw, sh), vs.mat, xEdge - 0.101, y, sw / 2 + 0.12, -Math.PI / 2));
-    g.add(mesh(new THREE.BoxGeometry(0.05, 0.05, sw + 0.15), M.dark, xEdge, y + sh / 2 + 0.05, (sw + 0.15) / 2));
-    if (on) {
-      if (rr.chance(0.25)) flicker.push(vs.mat);
-      lights.push({ x: xEdge, y, z: sw + 0.7, color: new THREE.Color(s.fg).lerp(new THREE.Color(s.bg), 0.3), intensity: 3.2, radius: 9, kind: 'sign' });
-    }
+    const flick = on && rr.chance(0.25) ? 1 + (fseed % 97) * 0.41 : 0;
+    at(0, 0, 0);
+    S.cast = true;
+    prop(P.dark);
+    S.box(xEdge, y, sw / 2 + 0.12, 0.2, sh, sw, 63 & ~3);
+    S.cast = false;
+    if (full) S.box(xEdge, y + sh / 2 + 0.05, (sw + 0.15) / 2, 0.05, 0.05, sw + 0.15);
+    S.cast = true;                      // 간판 양면이 몸통의 ±X 면을 대신한다
+    S.set('aMode', MODE.SIGN).set('aA', on ? 3.6 : 0.05, 0.25, flick, 0).set('aB', 0, 0, 0, 0);
+    at(xEdge + 0.101, y, sw / 2 + 0.12, Math.PI / 2);
+    S.plane(0, 0, 0, sw, sh, vs.uv);
+    at(xEdge - 0.101, y, sw / 2 + 0.12, -Math.PI / 2);
+    S.plane(0, 0, 0, sw, sh, vs.uv);
+    if (on) lights.push({ x: xEdge, y, z: sw + 0.7, color: new THREE.Color(s.fg).lerp(new THREE.Color(s.bg), 0.3), intensity: 3.2, radius: 9, kind: 'sign' });
   }
 
+  at(0, 0, 0);
+  S.cast = false;
   for (let fl = 1; fl < floors; fl++) {
     if (!rr.chance(0.55)) continue;
     const ax = rr.range(-w / 2 + 0.6, w / 2 - 0.6), ay = GROUND_FLOOR + (fl - 1) * FLOOR_H + 0.75;
-    g.add(mesh(new THREE.BoxGeometry(0.82, 0.6, 0.3), M.ac, ax, ay, 0.2));
-    g.add(mesh(new THREE.CircleGeometry(0.22, 16), M.grill, ax + 0.12, ay, 0.352));
+    if (!full) continue;
+    prop(P.ac);
+    S.cast = true;                      // 실외기: 낮에 파사드에 그림자가 보인다(예전과 같게)
+    S.box(ax, ay, 0.2, 0.82, 0.6, 0.3, 63 & ~32);
+    S.cast = false;
+    prop(P.grill);
+    S.disc(ax + 0.12, ay, 0.352, 0.22, 12);
   }
   const gx = (rr.chance(0.5) ? -1 : 1) * (w / 2 - 0.18);
-  g.add(mesh(new THREE.CylinderGeometry(0.028, 0.028, H - 0.6, 6), M.gas, gx, (H - 0.6) / 2, 0.06));
-  const gh = mesh(new THREE.CylinderGeometry(0.024, 0.024, w * 0.8, 6), M.gas, 0, GROUND_FLOOR + 0.35, 0.06);
-  gh.rotation.z = Math.PI / 2;
-  g.add(gh);
-
-  if (rr.chance(0.6)) g.add(mesh(new THREE.CylinderGeometry(0.7, 0.7, 1.4, 14), M.tank, rr.range(-w / 2 + 1, w / 2 - 1), H + 0.7, -rr.range(1.5, D - 1.5)));
-  if (rr.chance(0.4)) {
-    const ox = rr.range(-w / 4, w / 4), oz = -rr.range(2.5, D - 2.5);
-    g.add(mesh(new THREE.BoxGeometry(Math.min(4, w * 0.6), 2.4, 3.2), sideMats[styleIdx], ox, H + 1.2, oz));
-    if (rr.chance(0.6)) g.add(mesh(new THREE.PlaneGeometry(0.9, 0.7), M.roofWin, ox, H + 1.5, oz + 1.61));
+  if (full) {
+    prop(P.gas);
+    S.cylinder(gx, (H - 0.6) / 2, 0.06, 0.028, 0.028, H - 0.6, 6, 0);
+    at(0, GROUND_FLOOR + 0.35, 0.06, 0, 0, Math.PI / 2);
+    S.cylinder(0, 0, 0, 0.024, 0.024, w * 0.8, 6, 0);
+    at(0, 0, 0);
   }
-  g.add(mesh(new THREE.CylinderGeometry(0.015, 0.015, 3, 5), M.grill, rr.range(-w / 2 + 0.5, w / 2 - 0.5), H + 1.5, -rr.range(1, D - 1)));
-  for (const L of fac.lit) if (rr.chance(0.06)) lights.push({ x: L.x - w / 2, y: L.y, z: 0.9, color: new THREE.Color(L.warm ? 0xffc080 : 0xdcecff), intensity: 1.6, radius: 7, kind: 'window' });
-  return { group: g, height: H, depth: D, lights, flicker };
+  if (rr.chance(0.6)) {
+    const tx = rr.range(-w / 2 + 1, w / 2 - 1), tz = -rr.range(1.5, D - 1.5);
+    prop(P.tank);
+    S.cast = true;
+    S.cylinder(tx, H + 0.7, tz, 0.7, 0.7, 1.4, full ? 14 : 8, 1);
+    S.cast = false;
+  }
+  if (rr.chance(0.4)) {
+    const ox2 = rr.range(-w / 4, w / 4), oz = -rr.range(2.5, D - 2.5);
+    const bw = Math.min(4, w * 0.6);
+    S.set('aMode', MODE.SIDE).set('aA', styleIdx, ox, oy, 0).set('aB', 0, 0, 0, 0);
+    S.cast = true;
+    // 옥탑: 측벽 견본(m 단위 UV)
+    S.quadAxes(ox2, H + 1.2, oz + 1.6, 1, 0, 0, 0, 1, 0, bw, 2.4, [0, H, bw, H + 2.4]);
+    S.quadAxes(ox2, H + 1.2, oz - 1.6, -1, 0, 0, 0, 1, 0, bw, 2.4, [0, H, bw, H + 2.4]);
+    S.quadAxes(ox2 + bw / 2, H + 1.2, oz, 0, 0, -1, 0, 1, 0, 3.2, 2.4, [0, H, 3.2, H + 2.4]);
+    S.quadAxes(ox2 - bw / 2, H + 1.2, oz, 0, 0, 1, 0, 1, 0, 3.2, 2.4, [0, H, 3.2, H + 2.4]);
+    S.quadAxes(ox2, H + 2.4, oz, 1, 0, 0, 0, 0, -1, bw, 3.2, [0, 0, bw, 3.2]);
+    S.cast = false;
+    if (rr.chance(0.6)) {
+      S.set('aMode', MODE.PROP).set('aA', 0, 0, 0, 1).set('aB', 0, ROOF_WIN.r, ROOF_WIN.g, ROOF_WIN.b);
+      S.plane(ox2, H + 1.5, oz + 1.61, 0.9, 0.7);
+    }
+  }
+  const anx = rr.range(-w / 2 + 0.5, w / 2 - 0.5), anz = -rr.range(1, D - 1);
+  if (full) {
+    prop(P.grill);
+    S.cylinder(anx, H + 1.5, anz, 0.015, 0.015, 3, 5, 0);
+  }
+  // 창문 광원: 셰이더와 같은 해시로 점등 창을 고르고, 예전처럼 6%만 광원으로
+  const cellW = (w - 0.8) / nWin;
+  for (let f = 0; f < floors; f++) {
+    for (let i = 0; i < nWin; i++) {
+      const wk = f * 16 + i;
+      if (bhash(fseed, wk, 1) >= 0.42) continue;
+      const warm = bhash(fseed, wk, 2) < 0.7;
+      if (rr.chance(0.06)) lights.push({ x: 0.4 + (i + 0.5) * cellW - w / 2, y: GROUND_FLOOR + f * FLOOR_H + 1.6, z: 0.9, color: new THREE.Color(warm ? 0xffc080 : 0xdcecff), intensity: 1.6, radius: 7, kind: 'window' });
+    }
+  }
+  return { height: H, depth: D, lights };
+}
+
+/**
+ * 가로 간판: [글자 블록][바탕 늘림][오른쪽 테두리] 세 조각(같은 평면, 겹치지 않음).
+ * 간판이 블록보다 좁으면 블록을 가로로 눌러 넣는다(예전 fillText maxWidth 와 같은 효과).
+ */
+function fasciaQuads(S, f, Wm, Hm, y, z, base, mn, flick) {
+  S.set('aMode', MODE.SIGN).set('aA', base, mn, flick, 0).set('aB', 0, 0, 0, 0);
+  const e = FASCIA_EDGE / FASCIA_PXM;
+  const left = -Wm / 2;
+  const [u0, v0, u1, v1] = f.uv;
+  const blockW = Math.min(f.wm, Wm - e);
+  S.plane(left + blockW / 2, y, z, blockW, Hm, [u0, v0, u1, v1]);
+  const fillW = Wm - e - blockW;
+  if (fillW > 1e-3) S.plane(left + blockW + fillW / 2, y, z, fillW, Hm, [f.fillU, v0, f.fillU, v1]);
+  S.plane(Wm / 2 - e / 2, y, z, e, Hm, [u0 + f.edgeU, v0, u0, v1]);
 }
 
 /**
  * 그룹 안의 메시를 재질별로 하나씩 병합한다(noMerge 메시는 그대로 둔다). 루트 기준 좌표로 굽는다.
+ * (건물은 더 이상 쓰지 않지만 다른 시스템이 쓸 수 있게 남겨 둔다.)
  * @param {THREE.Object3D} root @returns {THREE.Group}
  */
 export function mergeByMaterial(root) {
@@ -699,4 +802,4 @@ export function mergeByMaterial(root) {
   return out;
 }
 
-export { rng, SHOPS, VERTICAL_SIGNS, canvas, tex, heightToNormal, noiseFill };
+export { rng, SHOPS, VERTICAL_SIGNS, WINDOW_SIGNS, WALL_STYLES, canvas, tex, heightToNormal, noiseFill };

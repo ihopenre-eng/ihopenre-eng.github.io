@@ -217,8 +217,9 @@ export function detectTier(hints = {}) {
       const ms = performance.now() - t0;
       res.benchMs = ms;
       res.tier = ms <= BENCH_ULTRA_MS ? 'ultra' : ms <= BENCH_HIGH_MS ? 'high' : 'medium';
-      // Integrated graphics rarely hold ultra even when a tiny benchmark says so.
-      if (res.tier === 'ultra' && /intel|uhd|iris|mali|adreno|powervr/i.test(res.renderer) && !/arc/i.test(res.renderer)) res.tier = 'high';
+      // Integrated graphics rarely hold ultra even when a tiny benchmark says so (Apple silicon and AMD APUs
+      // included: their renderer strings are "Apple M…/Apple GPU" and "AMD Radeon(TM) Graphics"/"Vega").
+      if (res.tier === 'ultra' && /intel|uhd|iris|mali|adreno|powervr|apple|radeon\(tm\) graphics|vega/i.test(res.renderer) && !/\barc\b/i.test(res.renderer)) res.tier = 'high';
       if (mem <= 2 || cores <= 2) res.tier = 'medium';
       res.reason = 'bench ' + ms.toFixed(1) + ' ms';
     } catch (e) {

@@ -6,6 +6,9 @@
 import * as THREE from 'three';
 
 const SUSP_REST = 0.28;
+// 정지 상태 서스펜션 압축량(질량 정규화라 차종 무관 ≈ 0.072 m)을 연결점 높이에 더해, 정지 시 차체 원점이
+// 지면(아트의 설계 높이)에 오게 한다 — 바퀴가 휠 아치 중심에 맞는다.
+const REST_SAG = 0.04;
 const SUSP_STIFF = 32;
 const SUSP_DAMP_C = 3.2, SUSP_DAMP_R = 4.4;
 const FRICTION = 2.6;
@@ -16,6 +19,13 @@ const BRAKE_FORCE = 0.55;              // × 질량(N) 비율
 const HANDBRAKE_FORCE = 0.9;
 const DRAG = 0.42;                     // 공기저항 계수(×v²)
 const ROLL = 12;                       // 구름저항(N per 100 kg)
+// 전조등 원뿔(env 스폿 풀). 세기는 칸델라 단위(물리 조명): 노면 10 m 지점 ≈ I·0.07/100
+const HEAD_SPOT_I = 320;
+const HEAD_SPOT_ANGLE = 0.40;          // 반각(rad)
+const HEAD_SPOT_PENUMBRA = 0.7;
+const HEAD_SPOT_RANGE = 45;
+const HEAD_SPOT_PITCH = 0.08;          // 아래로 약 4.6° — 0.6 m 높이에서 빔 중심이 약 8 m 앞 노면에 닿는다
+const HEAD_SPOT_COLOR = 0xfff4e6;
 
 export default function create(ctx) {
   const { THREE: T } = ctx;
@@ -23,6 +33,29 @@ export default function create(ctx) {
   let nextId = 1;
   const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), fwd = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
+  // 전조등 요청: 프레임마다 새로 만들지 않는다. update 에서 제출 → 같은 프레임의 env.lateUpdate 가 읽고 비운다
+  const headReq = [0, 1].map(() => ({ type: 'spot', position: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: 1 },
+    angle: HEAD_SPOT_ANGLE, penumbra: HEAD_SPOT_PENUMBRA, color: HEAD_SPOT_COLOR, intensity: 0, distance: HEAD_SPOT_RANGE, priority: 3 }));
+  const lp = new THREE.Vector3(), dir = new THREE.Vector3();
+  /** 블루프린트 아트의 전조등 중심(로컬) → 좌·우 평균 두 점. 없으면 차 앞 범퍼 높이로 추정 */
+  function headPoints(art, d) {
+    const pts = art.lightPoints && art.lightPoints.head && art.lightPoints.head.length ? art.lightPoints.head : null;
+    const L = new THREE.Vector3(), R = new THREE.Vector3();
+    if (!pts) {
+      L.set(d.width * 0.32, 0.72, d.length / 2);
+      R.set(-d.width * 0.32, 0.72, d.length / 2);
+      return [L, R];
+    }
+    let nl = 0, nr = 0;
+    for (const p of pts) {
+      if (p.x >= 0) { L.add(p); nl++; } else { R.add(p); nr++; }
+    }
+    if (!nl) L.copy(R).multiplyScalar(1 / Math.max(1, nr)).setX(0); else L.multiplyScalar(1 / nl);
+    if (!nr) R.copy(L).setX(-L.x); else R.multiplyScalar(1 / nr);
+    // 렌즈 바로 앞에서 쏘아 자기 렌즈·범퍼를 비추지 않게 한다
+    L.z += 0.12; R.z += 0.12;
+    return [L, R];
+  }
 
   function spawn(id, opts = {}) {
     const RAPIER = ctx.RAPIER, phys = ctx.physics, world = phys.world;
@@ -45,7 +78,7 @@ export default function create(ctx) {
     const ctrl = world.createVehicleController(body);
     ctrl.setIndexUpAxis = 1;
     ctrl.setIndexForwardAxis = 2;
-    const conY = d.wheelRadius + SUSP_REST * 0.6;
+    const conY = d.wheelRadius + SUSP_REST * 0.6 + REST_SAG;
     const wheelsPos = [[d.track / 2, conY, d.wheelbase / 2], [-d.track / 2, conY, d.wheelbase / 2], [d.track / 2, conY, -d.wheelbase / 2], [-d.track / 2, conY, -d.wheelbase / 2]];
     for (let i = 0; i < 4; i++) {
       const w = wheelsPos[i];
@@ -63,7 +96,8 @@ export default function create(ctx) {
     const engineForce = bp.mass * a * 1.35;
     const v = {
       id: nextId++, bp, body, collider: col, controller: ctrl, object3d: art.object3d, wheels: art.wheels,
-      head: art.headlights, tail: art.taillights,
+      head: art.headlights, tail: art.taillights, disposeArt: typeof art.dispose === 'function' ? art.dispose : null,
+      headPoints: headPoints(art, d),
       owner: opts.owner ?? null, persistent: !!opts.persistent,
       controls: { throttle: 0, brake: 0, steer: 0, handbrake: false },
       state: { speed: 0, speedKmh: 0, gear: 0, steerAngle: 0, rpm: 0 },
@@ -85,6 +119,37 @@ export default function create(ctx) {
     ctx.physics.untrack(v.body);
     ctx.physics.world.removeVehicleController(v.controller);
     ctx.physics.world.removeRigidBody(v.body);
+    if (v.disposeArt) v.disposeArt();
+  }
+
+  /**
+   * 운전 중인 차(지금은 플레이어 차 1대)의 전조등을 env 스폿 풀에 원뿔로 제출한다. update 에서 부르므로
+   * 같은 프레임의 env.lateUpdate 가 이번 자세로 배정한다(lateUpdate 에서 내면 env 다음이라 한 프레임 늦는다).
+   * 스폿이 2개 이상이면 좌·우 각각, 1개(low)면 가운데 하나를 1.7배로.
+   */
+  function submitHeadlights() {
+    const env = ctx.sys.env;
+    if (!env || !env.lights) return;
+    const night = ctx.uniforms.uCityLights.value;
+    if (night < 0.05) return;
+    const nSpot = env.lights.maxSpot | 0;
+    if (nSpot < 1) return;
+    let used = 0;
+    for (const v of list) {
+      if (!v.driver || used >= headReq.length) continue;
+      dir.set(0, -Math.sin(HEAD_SPOT_PITCH), Math.cos(HEAD_SPOT_PITCH)).applyQuaternion(v.quaternion);
+      const two = nSpot >= 2;
+      for (let s = 0; s < (two ? 2 : 1); s++) {
+        if (two) lp.copy(v.headPoints[s]); else lp.copy(v.headPoints[0]).add(v.headPoints[1]).multiplyScalar(0.5);
+        lp.applyQuaternion(v.quaternion).add(v.position);
+        const r = headReq[s];
+        r.position.x = lp.x; r.position.y = lp.y; r.position.z = lp.z;
+        r.direction.x = dir.x; r.direction.y = dir.y; r.direction.z = dir.z;
+        r.intensity = HEAD_SPOT_I * night * (two ? 1 : 1.7);
+        env.lights.submit(r);
+      }
+      used = headReq.length;     // 요청 객체가 2개뿐이라 한 대만(나머지는 교통 시스템이 생기면 확장)
+    }
   }
 
   const vehicles = {
@@ -167,30 +232,20 @@ export default function create(ctx) {
         for (let i = 0; i < 4; i++) {
           const w = v.wheels[i];
           const sl = ctrl.wheelSuspensionLength(i);
-          w.position.y = (d.wheelRadius + SUSP_REST * 0.6) - (sl ?? SUSP_REST);
+          w.position.y = (d.wheelRadius + SUSP_REST * 0.6 + REST_SAG) - (sl ?? SUSP_REST);
           w.rotation.y = i < 2 ? v.state.steerAngle : 0;
           const r = ctrl.wheelRotation(i);
           if (r !== null) w.children[0].rotation.x = r;
         }
-        // 램프: 밤엔 전조등, 제동 시 미등 밝게
+        // 램프: 운전자가 있을 때만 켠다(주차 차는 꺼짐). 밤엔 전조등, 제동 시 미등 밝게
         const night = ctx.uniforms.uCityLights.value;
-        v.head.emissiveIntensity = v.driver ? 0.2 + 30 * night : 0.2;
-        v.tail.emissiveIntensity = (v.driver ? 0.6 + 6 * night : 0.3) + (v.controls.brake > 0.1 ? 14 : 0);
+        v.head.emissiveIntensity = v.driver ? 0.2 + 30 * night : 0;
+        v.tail.emissiveIntensity = v.driver ? 0.6 + 6 * night + (v.controls.brake > 0.1 ? 14 : 0) : 0;
       }
+      submitHeadlights();
     },
 
-    lateUpdate() {
-      // 운전 중인 차의 전조등 빛을 광원 풀에 제출(노면에 빛이 떨어지게)
-      const env = ctx.sys.env;
-      if (!env || !env.lights) return;
-      const night = ctx.uniforms.uCityLights.value;
-      if (night < 0.05) return;
-      for (const v of list) {
-        if (!v.driver) continue;
-        fwd.set(0, 0, 1).applyQuaternion(v.quaternion);
-        env.lights.submit({ type: 'point', position: { x: v.position.x + fwd.x * 6, y: 1.0, z: v.position.z + fwd.z * 6 }, color: 0xfff1dc, intensity: 40 * night, distance: 16, priority: 2 });
-      }
-    },
+    lateUpdate() {},
   };
   return vehicles;
 }

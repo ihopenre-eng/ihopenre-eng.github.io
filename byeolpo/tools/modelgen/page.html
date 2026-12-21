@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>byeolpo modelgen</title>
+<!--
+  Model generation host page. Opened by tools/build-models.mjs in headless Chromium; it can also be
+  opened by hand through tools/serve.mjs for debugging a generator in DevTools:
+
+      http://localhost:8080/tools/modelgen/page.html?group=_sample
+
+  Contract for tools/modelgen/<group>/index.js (GAME_PROMPT §9.S2, details in docs/TESTING.md):
+
+      export async function build({ THREE, addons, only, want, log, group }) {
+        return [{ name, scene, animations?, extras?, textures? }, ...];
+      }
+-->
+<style>
+  body { margin: 0; padding: 16px; background: #0B1220; color: #F2F0EA; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; }
+  .err { color: #FF5A4F; } .ok { color: #19C3B1; } .dim { color: #7f8aa0; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "../../vendor/three/build/three.module.js",
+    "three/addons/": "../../vendor/three/examples/jsm/",
+    "rapier": "../../vendor/rapier/rapier.mjs"
+  }
+}
+</script>
+</head>
+<body>
+<div id="out">modelgen: loading…</div>
+<script type="module">
+import * as THREE from 'three';
+import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { ConvexGeometry } from 'three/addons/geometries/ConvexGeometry.js';
+import { ParametricGeometry } from 'three/addons/geometries/ParametricGeometry.js';
+import { LoftGeometry } from 'three/addons/geometries/LoftGeometry.js';
+import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
+import { SimplexNoise } from 'three/addons/math/SimplexNoise.js';
+import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+import { MeshoptSimplifier } from 'three/addons/libs/meshopt_simplifier.module.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ---------------------------------------------------------------------------------------------
+// Tuning
+// ---------------------------------------------------------------------------------------------
+const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const BASE64_CHUNK = 0x8000;
+const MAX_TEXTURE_SIZE = 4096; // §8.4: largest texture a phone must accept
+
+/** Everything a generator is likely to need, pre-imported. Anything else: await addons.load('path/File.js'). */
+const addons = {
+  BufferGeometryUtils,
+  SkeletonUtils,
+  RoundedBoxGeometry,
+  ConvexGeometry,
+  ParametricGeometry,
+  LoftGeometry,
+  SimplifyModifier,
+  SimplexNoise,
+  ImprovedNoise,
+  MeshoptSimplifier,
+  MeshoptDecoder,
+  GLTFExporter,
+  GLTFLoader,
+  /** Dynamic import of any other vendored addon, e.g. addons.load('geometries/DecalGeometry.js'). */
+  load: (path) => import(`three/addons/${String(path).replace(/^\/+/, '')}`),
+};
+
+const out = document.getElementById('out');
+function print(text, cls) {
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = text;
+  out.appendChild(line);
+}
+
+// --- binary <-> base64 (page.evaluate can only pass JSON) -------------------------------------
+function toBase64(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + BASE64_CHUNK));
+  }
+  return btoa(binary);
+}
+function fromBase64(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+// --- console capture: exporter problems are only reported through console.warn ----------------
+let captured = null;
+for (const level of ['warn', 'error']) {
+  const original = console[level].bind(console);
+  console[level] = (...args) => {
+    if (captured) {
+      captured.push(
+        args
+          .map((a) => {
+            if (typeof a === 'string') return a;
+            if (a instanceof Error) return a.message;
+            try {
+              return JSON.stringify(a);
+            } catch {
+              return String(a);
+            }
+          })
+          .join(' ')
+          .slice(0, 400),
+      );
+    }
+    original(...args);
+  };
+}
+
+function matcher(only) {
+  if (only == null || only === '') return () => true;
+  const patterns = String(only)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`));
+  return (name) => patterns.some((re) => re.test(name));
+}
+
+// --- generator bookkeeping ---------------------------------------------------------------------
+/** @type {{name:string, scene:any, animations:any[], extras:any, textures:any, error?:string}[]} */
+let items = [];
+
+function textureEntries(textures) {
+  if (!textures) return [];
+  if (Array.isArray(textures)) {
+    return textures.map((t, i) => {
+      if (!t || typeof t !== 'object' || !t.name) throw new Error(`textures[${i}] must be {name, image}`);
+      return { name: t.name, source: t.image ?? t.canvas ?? t.texture ?? t.data ?? t.source };
+    });
+  }
+  if (typeof textures === 'object') return Object.entries(textures).map(([name, source]) => ({ name, source }));
+  throw new Error('"textures" must be an array of {name, image} or an object {name: image}');
+}
+
+function describe(item) {
+  let textures = [];
+  let error = item.error;
+  try {
+    textures = textureEntries(item.textures).map((t) => t.name);
+  } catch (err) {
+    error = error || err.message;
+  }
+  return { name: item.name, animations: (item.animations || []).map((c) => c && c.name), textures, error };
+}
+
+async function build({ moduleUrl, group, only = null }) {
+  items = [];
+  const mod = await import(moduleUrl);
+  if (typeof mod.build !== 'function') throw new Error(`${moduleUrl} must export "async function build({THREE, addons, only})"`);
+  await MeshoptSimplifier.ready;
+  await MeshoptDecoder.ready;
+  const want = matcher(only);
+  const result = await mod.build({ THREE, addons, only, want, group, log: (...a) => console.log(`[${group}]`, ...a) });
+  if (!Array.isArray(result)) throw new Error(`build() of group "${group}" must return an array, got ${result === null ? 'null' : typeof result}`);
+
+  const seen = new Set();
+  result.forEach((raw, i) => {
+    const item = { name: raw && raw.name, scene: raw && raw.scene, animations: (raw && raw.animations) || [], extras: raw && raw.extras, textures: raw && raw.textures };
+    if (!raw || typeof raw !== 'object') item.error = `item ${i} is not an object`;
+    else if (typeof raw.name !== 'string' || !NAME_PATTERN.test(raw.name)) item.error = `item ${i}: "name" must match ${NAME_PATTERN} (it becomes the file name), got ${JSON.stringify(raw.name)}`;
+    else if (seen.has(raw.name)) item.error = `duplicate item name "${raw.name}"`;
+    else if (!(raw.scene && (raw.scene.isObject3D || typeof raw.scene === 'function'))) item.error = `"${raw.name}": "scene" must be a THREE.Object3D or a function returning one`;
+    else if (!Array.isArray(item.animations) || item.animations.some((c) => !(c && c.isAnimationClip) && !(c instanceof THREE.AnimationClip))) item.error = `"${raw.name}": "animations" must be an array of THREE.AnimationClip`;
+    if (typeof item.name !== 'string' || !item.name) item.name = `item_${i}`;
+    seen.add(item.name);
+    items.push(item);
+  });
+  return items.map(describe);
+}
+
+/** The item's root becomes the glTF scene, so gltf.scene after loading is that root (name, userData, children). */
+function toExportScene(root, name) {
+  if (root.isScene) {
+    if (!root.name) root.name = name;
+    return root;
+  }
+  const scene = new THREE.Scene();
+  root.updateMatrix();
+  const plainGroup = (root.type === 'Group' || root.type === 'Object3D') && root.matrix.equals(new THREE.Matrix4()) && root.pivot == null;
+  if (plainGroup) {
+    scene.name = root.name || name;
+    scene.userData = root.userData;
+    for (const child of [...root.children]) scene.add(child);
+  } else {
+    scene.name = name;
+    scene.add(root);
+  }
+  return scene;
+}
+
+function checkTracks(scene, clips, warnings) {
+  const exportable = new Set(['position', 'quaternion', 'scale', 'morphTargetInfluences']);
+  for (const clip of clips) {
+    if (!clip.name) warnings.push('an AnimationClip has no name');
+    for (const track of clip.tracks) {
+      let parsed;
+      try {
+        parsed = THREE.PropertyBinding.parseTrackName(track.name);
+      } catch (err) {
+        warnings.push(`clip "${clip.name}": bad track name "${track.name}"`);
+        continue;
+      }
+      if (!exportable.has(parsed.propertyName)) {
+        warnings.push(`clip "${clip.name}": track "${track.name}" animates .${parsed.propertyName}; glTF only stores position / quaternion / scale / morphTargetInfluences`);
+      } else if (!THREE.PropertyBinding.findNode(scene, parsed.nodeName)) {
+        warnings.push(`clip "${clip.name}": track "${track.name}" targets a node that is not in the scene`);
+      }
+    }
+  }
+}
+
+function checkNames(scene, warnings) {
+  const counts = new Map();
+  scene.traverse((o) => {
+    if (!o.name) return;
+    counts.set(o.name, (counts.get(o.name) || 0) + 1);
+    const clean = THREE.PropertyBinding.sanitizeNodeName(o.name);
+    if (clean !== o.name) warnings.push(`node name "${o.name}" will load as "${clean}" (avoid spaces and [ ] . : /)`);
+  });
+  const dup = [...counts].filter(([, n]) => n > 1).map(([name, n]) => `${name}×${n}`);
+  if (dup.length) warnings.push(`duplicate node names get _1, _2 … suffixes when loaded: ${dup.slice(0, 8).join(', ')}${dup.length > 8 ? ' …' : ''}`);
+}
+
+async function exportItem(index) {
+  const item = items[index];
+  if (!item) throw new Error(`no item ${index}`);
+  if (item.error) throw new Error(item.error);
+  const warnings = (captured = []);
+  try {
+    let root = item.scene;
+    if (typeof root === 'function') root = await root();
+    if (!root || !root.isObject3D) throw new Error(`"${item.name}": scene() did not return a THREE.Object3D`);
+    const scene = toExportScene(root, item.name);
+    scene.updateMatrixWorld(true);
+    checkNames(scene, warnings);
+    checkTracks(scene, item.animations, warnings);
+
+    const glb = await new GLTFExporter().parseAsync(scene, {
+      binary: true,
+      trs: true,
+      // glTF has no "hidden" flag: export everything and let the runtime decide what to show (LODs …)
+      onlyVisible: false,
+      animations: item.animations,
+      maxTextureSize: MAX_TEXTURE_SIZE,
+    });
+    if (!(glb instanceof ArrayBuffer)) throw new Error('GLTFExporter did not return binary data');
+    let extras = null;
+    if (item.extras !== undefined && item.extras !== null) {
+      try {
+        extras = JSON.parse(JSON.stringify(item.extras));
+      } catch (err) {
+        throw new Error(`"${item.name}": extras is not JSON-serializable (${err.message})`);
+      }
+    }
+    return { name: item.name, base64: toBase64(glb), bytes: glb.byteLength, extras, warnings: [...new Set(warnings)] };
+  } finally {
+    captured = null;
+  }
+}
+
+// --- textures → PNG ----------------------------------------------------------------------------
+async function toPngBytes(source, label) {
+  let src = source;
+  if (typeof src === 'function') src = await src();
+  if (src && src.isTexture) src = src.image;
+  if (typeof src === 'string') {
+    if (!/^data:image\/png;base64,/.test(src)) throw new Error(`texture "${label}": only PNG data URLs are accepted as strings`);
+    const buf = fromBase64(src.slice(src.indexOf(',') + 1));
+    const bmp = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
+    return { buffer: buf, width: bmp.width, height: bmp.height };
+  }
+  if (!src) throw new Error(`texture "${label}": no image`);
+
+  let canvas;
+  if (src instanceof HTMLCanvasElement || (typeof OffscreenCanvas !== 'undefined' && src instanceof OffscreenCanvas)) {
+    canvas = src;
+  } else {
+    let imageData = null;
+    if (src instanceof ImageData) imageData = src;
+    else if (src.data && src.width && src.height && !(src instanceof HTMLImageElement) && !(typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap)) {
+      // DataTexture image: {data, width, height}; RGBA8 only
+      const expected = src.width * src.height * 4;
+      if (!(src.data instanceof Uint8Array || src.data instanceof Uint8ClampedArray) || src.data.length !== expected) {
+        throw new Error(`texture "${label}": raw data must be RGBA8 (Uint8Array of width*height*4)`);
+      }
+      imageData = new ImageData(new Uint8ClampedArray(src.data.buffer, src.data.byteOffset, expected), src.width, src.height);
+    }
+    const width = imageData ? imageData.width : src.width || src.naturalWidth;
+    const height = imageData ? imageData.height : src.height || src.naturalHeight;
+    if (!width || !height) throw new Error(`texture "${label}": unsupported image type`);
+    canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (imageData) ctx.putImageData(imageData, 0, 0);
+    else ctx.drawImage(src, 0, 0);
+  }
+  const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: 'image/png' }) : await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error(`texture "${label}": PNG encoding failed (tainted or zero-sized canvas?)`);
+  return { buffer: await blob.arrayBuffer(), width: canvas.width, height: canvas.height };
+}
+
+async function exportTextures(index) {
+  const item = items[index];
+  if (!item) throw new Error(`no item ${index}`);
+  const result = [];
+  for (const { name, source } of textureEntries(item.textures)) {
+    const base = String(name).replace(/\.png$/i, '');
+    if (!NAME_PATTERN.test(base)) throw new Error(`texture name "${name}" must match ${NAME_PATTERN}`);
+    const png = await toPngBytes(source, name);
+    result.push({ name: base, base64: toBase64(png.buffer), bytes: png.buffer.byteLength, width: png.width, height: png.height });
+  }
+  return result;
+}
+
+/** Frees an item's GPU-less resources once it is written (large batches would otherwise pile up). */
+function release(index) {
+  const item = items[index];
+  if (!item) return;
+  if (item.scene && item.scene.isObject3D) {
+    item.scene.traverse((o) => {
+      if (o.geometry && o.geometry.dispose) o.geometry.dispose();
+    });
+  }
+  items[index] = { name: item.name, released: true, error: 'released' };
+}
+
+// --- inspection of a finished GLB, exactly as the runtime will see it ----------------------------
+function attributeInfo(attr) {
+  return { itemSize: attr.itemSize, type: attr.array.constructor.name, normalized: !!attr.normalized, count: attr.count };
+}
+
+async function inspect(base64) {
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  const gltf = await loader.parseAsync(fromBase64(base64), '');
+  const json = gltf.parser.json;
+  const round = (v) => Math.round(v * 1e4) / 1e4;
+
+  const nodes = [];
+  const meshes = [];
+  const materials = new Map();
+  const skins = [];
+  let triangles = 0;
+  let vertices = 0;
+  gltf.scene.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+
+  gltf.scene.traverse((o) => {
+    if (o !== gltf.scene) {
+      nodes.push({
+        name: o.name,
+        type: o.type,
+        parent: o.parent === gltf.scene ? '' : o.parent.name,
+        userData: Object.keys(o.userData).length ? JSON.parse(JSON.stringify(o.userData)) : null,
+      });
+    }
+    if (o.isMesh) {
+      const g = o.geometry;
+      const tris = (g.index ? g.index.count : g.getAttribute('position').count) / 3;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) materials.set(m.name || `(unnamed ${m.type})`, m.type);
+      const attributes = {};
+      for (const name of Object.keys(g.attributes).sort()) attributes[name] = attributeInfo(g.attributes[name]);
+      // primitives of one multi-material mesh load as sibling meshes under a Group named after it
+      const owner = o.parent && o.parent !== gltf.scene && o.parent.type === 'Group' && o.name.startsWith(`${o.parent.name}_`) ? o.parent.name : o.name;
+      meshes.push({
+        name: o.name,
+        owner,
+        triangles: tris,
+        vertices: g.getAttribute('position').count,
+        attributes,
+        indexed: !!g.index,
+        materials: mats.map((m) => m.name),
+        skinned: !!o.isSkinnedMesh,
+        morphTargets: g.morphAttributes.position ? g.morphAttributes.position.length : 0,
+      });
+      triangles += tris;
+      vertices += g.getAttribute('position').count;
+      if (o.isSkinnedMesh) skins.push({ mesh: o.name, bones: o.skeleton.bones.map((b) => b.name) });
+      if (!g.boundingBox) g.computeBoundingBox();
+      box.union(g.boundingBox.clone().applyMatrix4(o.matrixWorld));
+    }
+  });
+
+  return {
+    sceneName: gltf.scene.name,
+    sceneUserData: JSON.parse(JSON.stringify(gltf.scene.userData || {})),
+    nodes,
+    meshes,
+    materials: [...materials].map(([name, type]) => ({ name, type })).sort((a, b) => a.name.localeCompare(b.name)),
+    skins,
+    clips: gltf.animations.map((c) => ({
+      name: c.name,
+      duration: round(c.duration),
+      tracks: c.tracks.map((t) => t.name).sort(),
+      userData: c.userData && Object.keys(c.userData).length ? JSON.parse(JSON.stringify(c.userData)) : null,
+    })),
+    triangles,
+    vertices,
+    textures: (json.textures || []).length,
+    images: (json.images || []).length,
+    bounds: box.isEmpty() ? null : { min: box.min.toArray().map(round), max: box.max.toArray().map(round) },
+    extensionsUsed: json.extensionsUsed || [],
+    extensionsRequired: json.extensionsRequired || [],
+  };
+}
+
+window.__modelgen = { THREE, addons, build, exportItem, exportTextures, release, inspect, ready: Promise.all([MeshoptSimplifier.ready, MeshoptDecoder.ready]).then(() => {}) };
+await window.__modelgen.ready;
+out.textContent = '';
+print('modelgen ready (three r' + THREE.REVISION + ')', 'ok');
+
+// Manual mode: ?group=<name>[&only=<pattern>] builds and lists the items without writing anything.
+const params = new URLSearchParams(location.search);
+if (params.get('group')) {
+  const group = params.get('group');
+  try {
+    const list = await build({ moduleUrl: new URL(`./${group}/index.js`, location.href).href, group, only: params.get('only') });
+    for (const [i, entry] of list.entries()) {
+      if (entry.error) {
+        print(`${entry.name}: ${entry.error}`, 'err');
+        continue;
+      }
+      const glb = await exportItem(i);
+      const info = await inspect(glb.base64);
+      print(`${entry.name}: ${glb.bytes} bytes raw, ${info.triangles} triangles, ${info.nodes.length} nodes, clips [${info.clips.map((c) => c.name).join(', ')}]`);
+      for (const w of glb.warnings) print(`  warning: ${w}`, 'dim');
+    }
+    print('done (nothing was written; use node tools/build-models.mjs to write files)', 'ok');
+  } catch (err) {
+    print(String(err && err.stack ? err.stack : err), 'err');
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# tool-only npm dependencies (gltfpack ...) - reinstall with: cd tools && npm install
+node_modules/
+# scratch output of tools run without an explicit --out
+.tmp/
+*.log

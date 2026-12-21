@@ -1,4 +1,4 @@
-# 별포 BYEOLPO — 마스터 빌드 프롬프트 v1.0
+# 별포 BYEOLPO — 마스터 빌드 프롬프트 v1.1
 
 > 브라우저(PC·모바일)에서 설치 없이 실행되는 오리지널 3D 오픈월드 액션 게임 **「별포 BYEOLPO」**를 처음부터 끝까지 만들기 위한 단일 진실 원천(SSOT)이자, 모든 빌드 에이전트에게 주어지는 프롬프트.
 > 프로젝트 루트: `/home/user/ihopenre-eng.github.io/byeolpo/` (이하 `byeolpo/`). 배포: GitHub Pages 정적 호스팅(빌드 단계 없음).
@@ -9,6 +9,7 @@
 
 - 너는 이 프로젝트의 빌드 에이전트다. 어느 작업 패키지(WP)를 맡는지는 별도 지시로 받는다.
 - **Part I (§1–§8)**: 전원 필독. **Part II (§9)**: 자기 WP 전체 + 자기가 호출하는 다른 WP의 "공개 API". **Part III (§10–§12)**: 게임플레이·UI·콘텐츠 담당 필독.
+- **Part IV (§13) 계약 보강 v1.1**: 전원 필독. 스펙 리뷰에서 확정된 정정 사항이며 **Part I–III과 충돌하면 §13이 우선**한다. 자기 WP 절을 읽은 뒤 반드시 §13에서 자기 시스템 이름을 검색해 겹치는 규칙을 확인한다.
 - §7·§9의 API 계약은 병렬 작업의 접착제다. **임의로 바꾸지 않는다.** 부족하면 자기 모듈 쪽에서 *확장*하고, 최종 보고의 `contractNotes`에 적는다.
 - 코드가 문서와 다르면: `src/core/**`, `src/_stubs/**`의 JSDoc이 문서보다 우선한다(코드가 진실). 그 외에는 이 문서가 우선.
 - 기억에 의존하지 말 것: three.js r187, Rapier 0.21의 API는 `vendor/` 소스와 `vendor/rapier/types/*.d.ts`를 **직접 열어 확인**한다.
@@ -233,7 +234,8 @@ ctx = {
   renderer, scene, camera,          // gfx.init이 생성 (PerspectiveCamera)
   config, settings, quality,        // 정적 상수 / 사용자 설정 / 해석된 티어 값(§4.1)
   events, input, physics, scheduler, uniforms, materials, texgen, assets, i18n, save, debug,
-  time: { real, sim, dt, fixedDt /* 1/60 */, frame, scale },
+  mathx, rng, shaderlib,
+  time: { real, sim, dt, realDt, fixedDt /* 1/60 */, frame, scale },   // dt·realDt 의미는 §13.3
   mode, setMode(mode),              // 'boot'|'menu'|'playing'|'paused'|'cutscene'|'photo'|'dead'
   sys: { /* 이름 → 시스템 인스턴스 (§6.3) */ },
 }
@@ -261,7 +263,8 @@ export default function create(ctx) {
 필요한 훅만 구현한다.
 
 **시스템 목록 / init 순서** (`src/manifest.js`):
-`gfx, audio, env, fx, propArt, vehicleArt, characterArt, city, world, ground, terrain, props, buildings, landmarks, vehicles, characters, traffic, peds, police, player, weapons, camera, economy, missions, activities, hud, minimap, menu, touch, radio`
+`gfx, audio, env, fx, propArt, vehicleArt, characterArt, city, world, ground, terrain, props, buildings, landmarks, vehicles, characters, traffic, peds, police, player, weapons, camera, economy, missions, activities, hud, minimap, menu, touch, radio, flow`
+각 시스템의 엔트리 파일 경로는 **§13.1 표가 유일한 기준**이다(경로가 다르면 조용히 스텁으로 폴백된다). `flow`(§13.13)는 `update` 순서에서도 맨 끝.
 
 **단계별 호출 순서**
 - `fixedUpdate`: player → traffic → peds → police → weapons → vehicles → characters → missions → activities → fx
@@ -283,11 +286,11 @@ frame(now):
     acc += realDt × time.scale
     while (acc ≥ 1/60 && steps < 4): fixedUpdate → physics.step → postPhysics; acc −= 1/60
     (4스텝 초과분은 버린다)
-  update(realDt) → lateUpdate(realDt) → gfx.render()
+  update(time.dt) → lateUpdate(time.dt) → gfx.render()      // time.dt / time.realDt 의미는 §13.3
 ```
 - 물리 보간: `physics.track(body)`로 등록한 바디는 이전/현재 포즈를 보관한다. 렌더용 변환은 `physics.interpolated(body, outPos, outQuat)`.
 - `paused`/`photo`: 시뮬레이션 정지(UI·카메라·렌더만).
-- 테스트 모드(`?test=1`): 벽시계 무시, 렌더 프레임당 정확히 1 스텝. `__bp.step(sec)`은 렌더 없이 동기 진행.
+- 테스트 모드(`?test=1`): 벽시계 무시, 렌더 프레임당 정확히 1 스텝. `__bp.step(sec)`은 렌더 없이 진행하며 **Promise를 반환**한다(§13.4).
 
 ### 6.5 이벤트 (`ctx.events`: `on(type, fn) → off`, `once`, `emit(type, payload)` 동기)
 네임스페이스는 콜론. 페이로드 객체는 재사용될 수 있으니 보관하려면 복사.
@@ -402,10 +405,10 @@ __bp.ready: Promise<void>                 // 부팅 완료(mode가 'menu' 또는
 __bp.errors: {sys, phase, message, stack}[]
 __bp.fallbacks: {name, reason}[]
 __bp.state(): object                      // 아래 스냅샷(JSON 직렬화 가능)
-__bp.step(seconds, {render=false}?)       // 고정 스텝으로 동기 진행
+__bp.step(seconds, {render=false}?): Promise<void>   // 고정 스텝 진행, 스텝 사이 매크로태스크 양보(§13.4). 반드시 await
 __bp.render(n=1): Promise<void>
 __bp.setManual(bool)
-__bp.teleport(x, z, heading=0, y?)
+__bp.teleport(x, z, heading=0, y?): Promise<void>     // 발밑 콜라이더 준비 후 resolve(§13.4)
 __bp.setTime(hours); __bp.setWeather(type, instant=true); __bp.setQuality(tier)
 __bp.spawnVehicle(blueprintId, {x, z, heading}?): number   // 기본: 플레이어 앞 6 m
 __bp.enterVehicle(id?); __bp.exitVehicle()
@@ -1120,7 +1123,7 @@ activities.list; activities.start(id); activities.active
 4. **생활 밀착 미션**: 배달, 대리운전, 회수 같은 현실적인 일감에서 큰 사건으로.
 
 ### 10.2 시작 상태
-새 게임: 08:30 맑음, 옛골의 옥탑방(안가) 옥상에서 시작. 건물 앞에 스쿠터 `sori`(P1 전에는 경차 `bom`)가 주차돼 있다. 소지금 ₩150,000. 미션 1 가능. 조작 안내는 문맥 프롬프트로 처음 한 번씩.
+새 게임: 08:30 맑음, 옛골 옥탑방(안가) **건물 출입구 앞 보도**(`spawn.player`)에서 시작(옥상은 인트로 컷신 숏으로만 — 건물은 속이 찬 프리즘이라 내려올 수 없다). 건물 앞에 경차 `bom`이 주차돼 있다. 소지금 ₩150,000. 미션 1 자동 시작. 조작 안내는 문맥 프롬프트로 처음 한 번씩. 흐름의 담당·순서는 §13.13.
 
 ### 10.3 조작 보조
 - 키보드 조향은 속도 감응 램프. 패드·터치는 아날로그.
@@ -1166,6 +1169,7 @@ activities.list; activities.start(id); activities.active
 - 체력 0: 슬로모션(time.scale 0.3) → 화면이 차가운 색으로 가라앉으며 "의식 불명" 배너 → 가장 가까운 병원 앞에서 6시간 뒤 리스폰. 병원비 = 소지금의 5%(최대 ₩500,000).
 - 체포: "체포됨" 배너 → 가장 가까운 경찰서 앞. 벌금 8%(최대 ₩800,000), 탄약 몰수.
 - 진행 중 미션은 실패 처리(체크포인트 재시작 제안).
+- 누가 무엇을 하는지(player → 이벤트 → economy가 전 과정 수행)는 §13.12.
 
 ### 10.7 스토리 미션 (전부 오리지널)
 | # | 제목 | 의뢰 | 개요 | 가르치는 것 | 보상 |
@@ -1215,7 +1219,7 @@ activities.list; activities.start(id); activities.active
 - 날씨는 플레이에 영향: 젖은 노면 마찰 ×0.8, 비 올 때 보행자 감소·우산, 안개 시 가시거리.
 
 ### 10.12 저장
-자동 저장: 미션 완료, 안가 취침, 안전할 때(비수배·비미션) 5분마다. 프로바이더: player(위치·체력·무기), economy, missions, activities, env(시간·날씨), vehicles(보유 차량). 설정은 별도 키.
+자동 저장: 미션 완료, 안가 취침, 안전할 때(비수배·비미션) 5분마다. 프로바이더: player(위치·체력·무기), economy, missions, activities, env(시간·날씨), vehicles(보유 차량). 설정은 별도 키. 등록 주체·새 게임/이어하기 수명주기는 §13.13.
 
 ---
 
@@ -1231,3 +1235,139 @@ activities.list; activities.start(id); activities.active
 
 ## 12. 스트레치 (v1 이후)
 탐조등 헬기, 보트·제트스키, 달오름 언덕 경사 지구, 진입 가능한 실내(편의점·카센터·옥탑방), 관절 래그돌, 평면 반사(젖은 노면), TAA, 볼류메트릭 라이트 샤프트, 차량 튜닝, 스토리 미션 7–10의 선택 분기 엔딩 연출, 포토 모드 필터·프레임.
+
+---
+
+# Part IV — 계약 보강 v1.1 (전원 필독 · 앞 내용과 충돌하면 이 절이 우선)
+
+스펙 리뷰에서 나온 결함(담당 중복·누락, 부호·단위 불일치, 불가능한 시작 조건 등)을 정리한 확정 규칙이다.
+
+## 13. 보강 규칙
+
+### 13.1 시스템 엔트리 경로 (매니페스트는 이 경로만 사용)
+`gfx` src/render/gfx.js · `audio` src/audio/audio.js · `radio` src/audio/radio.js · `env` src/env/env.js · `fx` src/fx/fx.js · `propArt` src/world/propArt/propArt.js · `vehicleArt` src/vehicles/art/vehicleArt.js · `characterArt` src/characters/art/characterArt.js · `city` src/city/city.js · `world` src/world/world.js · `ground` src/world/ground/ground.js · `terrain` src/world/terrain/terrain.js · `props` src/world/props/props.js · `buildings` src/buildings/buildings.js · `landmarks` src/landmarks/landmarks.js · `vehicles` src/vehicles/vehicles.js · `characters` src/characters/characters.js · `traffic` src/ai/traffic.js · `peds` src/ai/peds.js · `police` src/ai/police.js · `player` src/game/player/player.js · `weapons` src/game/weapons/weapons.js · `camera` src/game/camera/camera.js · `economy` src/game/economy/economy.js · `missions` src/game/missions/missions.js · `activities` src/game/activities/activities.js · `hud` src/ui/hud/hud.js · `minimap` src/ui/minimap/minimap.js · `menu` src/ui/menu/menu.js · `touch` src/ui/touch/touch.js · **`flow` src/game/flow/flow.js**(신규, init 순서 맨 끝).
+- 파일명이 틀리면 조용히 스텁이 로드된다. 모든 WP는 최종 보고에 **"`__bp.fallbacks`에 내 시스템이 없음"**을 확인해 적는다.
+
+### 13.2 로더·수명주기
+- 순서: ① 모든 모듈 import + `create(ctx)`(이 시점에 `ctx.sys` 전체가 채워짐) → ② 매니페스트 순서로 `await init()`. 실패하면 `ctx.sys[name]`을 스텁 인스턴스로 교체하고 스텁을 init → ③ `world.ready` → ④ 매니페스트 순서로 `start()`.
+- 교체 가능성 때문에 `ctx.sys.X` 참조는 **`start()` 이후에만** 변수에 보관한다. init에서는 §6.2 허용 목록의 등록 호출과, 매니페스트상 앞선 시스템의 읽기 전용 조회(`city.data`·질의, `propArt.get`, `env.envMap`)만 한다.
+- 레이어 `build` 예외는 타일 매니저가 잡는다: `__bp.errors`에 `{sys: <레이어>, phase: 'build'}` 기록 후 빈 결과로 완료 처리(`world.ready`는 반드시 resolve). 연속 3개 타일 실패 시 그 레이어를 끈다.
+- ctx에 `mathx`, `rng`, `shaderlib`도 포함된다. 순수 JS 모듈은 `src/core/mathx.js`·`rng.js`를 직접 import해도 된다.
+
+### 13.3 시간·프레임 단계
+- `time.realDt` = 클램프된 벽시계 dt. `time.dt` = 시뮬레이션 대상 모드에서 `realDt × time.scale`, paused/photo/boot에서 0. `update(dt)`·`lateUpdate(dt)`의 인자는 `time.dt`.
+- 게임플레이·AI·env·타이머는 인자 dt와 `ctx.time.sim`만 쓴다. **게임플레이 코드에서 `setTimeout`·`setInterval`·`Date.now`·`performance.now`로 기다리지 않는다.** hud·menu·touch·minimap·camera·gfx·오디오 페이드만 `time.realDt`.
+- 게임플레이 Promise는 `fixedUpdate`/`update` 훅 안에서만 resolve한다.
+- 물리 바디의 보간 렌더 변환은 `update`에서 object3d에 쓴다. `lateUpdate`는 카메라 의존 작업(LOD·컬링·빌보드·시선 IK)만.
+- `env.lights.submit`은 fixedUpdate/postPhysics/update에서만 호출. env가 `lateUpdate`에서 소비한다.
+- `world.lightSources`는 타일 매니저가 레이어의 `Built.lights`(레벨 0·1)로만 채운다. 유일한 소비자는 `props`(가까운 N개를 submit). 건물·간판은 `Built.lights` 반환만 한다.
+
+### 13.4 자동화·헤드리스 테스트
+- `__bp.step(seconds, opts) → Promise<void>`. 스텝마다 `input.update → fixedUpdate → physics.step → postPhysics → update(1/60) → lateUpdate(1/60) → scheduler.run`(렌더만 생략)하고, 스텝 사이에 매크로태스크를 한 번 양보해(MessageChannel) Promise 후속 처리가 끝나게 한다. 도구와 테스트는 반드시 `await`.
+- `__bp.teleport(...) → Promise<void>`: 발밑 콜라이더가 준비될 때까지 플레이어를 고정했다가 resolve.
+- `world.collidersReadyAt(x, z): boolean`. vehicles·characters는 false인 위치의 바디를 고정하고 true가 되면 재개한다.
+- **`src/core/headless.js`**: `createHeadlessCtx({only?, seed?}) → ctx` — DOM·WebGL 없이 events·physics·scheduler·rng·mathx·world와 스텁으로 부팅, `ctx.step(sec)`은 `__bp.step`과 같은 순서. 그래서 `src/core/**`·`src/_stubs/**`는 모듈 최상위와 init에서 `window`/`document`에 무방비로 접근하지 않는다. 물리·AI·게임플레이 WP의 Node 테스트는 이 ctx를 쓴다(브라우저보다 훨씬 빠르다). 렌더 검증만 `shot.mjs`.
+
+### 13.5 부호·단위 (§6.1 보충)
+- `controls.throttle ∈ [−1, 1]`(음수 = 후진 구동), `brake ∈ [0, 1]`은 제동만. "정지 상태에서 브레이크 유지 = 후진" 변환은 **호출자(player)**가 한다. AI는 음수 throttle을 직접 준다. `state.gear`: −1 / 0 / 1..n.
+- `state.steerAngle`(rad)은 heading과 같은 부호(+ = 좌). yaw는 heading 규약, pitch는 + = 위.
+- `input.look`은 **rad 단위 프레임 증분**(입력 계층이 마우스·스틱·터치를 변환). x + = 우(yaw 감소), y + = 아래. `moveX` + = 우, `moveY` + = 전진.
+- `seats[i]`·`doors[i]`·`doorPoints[i]`는 같은 인덱스(0 = 운전석 FL, 이후 FR, RL, RR; 전용 문이 없으면 가장 가까운 문 재사용). 2륜의 hubs/wheels는 [F, R].
+- `deform`의 magnitude = 패임 깊이(m, 0–0.4). `camera.shake` amplitude = rad. `vehicle:collision.impulse` = N·s 스칼라. `props.knock` impulse = Vector3(N·s). CityData `speedLimit` = m/s.
+- 발소리 매핑: paver → concrete, dirt → sand, wood → concrete. 알 수 없는 사운드 id는 무음 더미 핸들 + 1회 경고.
+- 광도 기준: 맑은 정오 태양 DirectionalLight intensity = π일 때 exposure 1.0, 야간 exposure ≤ 2.0. 발광 수치(§3.3)는 이 기준의 휘도이고 야간 조명에는 `uCityLights`를 곱한다.
+
+### 13.6 셰이더·노출 소유
+- 코어가 부팅 시 `THREE.ShaderChunk.bpFogPars`·`bpApplyFog`(기본 지수 안개)를 등록한다. env는 init에서 두 청크를 자기 구현으로 덮어쓴다. 커스텀 셰이더는 `#include <bpFogPars>`와 `bpApplyFog(color, worldPos)`만 쓴다. `env.fogGLSL`은 없다.
+- `uExposure`의 갱신 주체는 gfx. 노출은 최종 패스에서 한 번만 곱한다.
+- `gfx.setGrade(partial, layer = 'base' | 'override')`: base는 env 전용, override는 기절·컷신 같은 일시 연출용(`setGrade(null, 'override')`로 해제).
+- 렌더러 생성·포스트는 gfx, `scene.background/environment/fog`·광원·`renderer.shadowMap` 설정은 env.
+
+### 13.7 충돌 매트릭스
+- 필터는 코어의 `physics.MASK.<GROUP>` 상수만 쓴다.
+- 키네마틱 보행자 캡슐은 차량에게 움직이지 않는 벽이 된다. 그래서 캐릭터 캡슐은 `setSolverGroups(physics.groups(G.CHARACTER, 0))` + 충돌 이벤트만 켠다(질의·이벤트는 되고 힘은 주고받지 않음).
+- 차량 → 보행자 피격은 characters가 `physics.onCollision`(started) + 상대속도로 판정: > 3 m/s 넘어짐, > 12 m/s 치명, 그 미만은 차체 밖으로 밀려남. vehicles는 상대가 `character`인 접촉을 접촉력 손상에서 제외한다.
+- 피해 적용은 `Character.damage()` 한 곳: kind가 bullet|explosion이면 방탄이 먼저 흡수, 그 외는 방탄 무시. 머리 배율은 weapons가 `point.y − position.y > 0.86 × height`일 때 ×2.5를 넘긴다. 기본 체력: cop 150, 그 외 100. 플레이어 회복은 player가 `character.health`에 직접 쓴다.
+- `fx:explosion`의 피해는 구독자가 적용한다(characters: damage + knockdown, vehicles: applyDamage). fx는 시각 효과와 강체 임펄스만.
+
+### 13.8 지형 높이·콜라이더 분담·물
+- 높이/표면 프로바이더는 단일 슬롯이며 **`ground`만** 등록한다(`city.groundY`·`city.surfaceAt`에 위임 — 합성 높이의 유일한 진실은 city). `world.surfaceAt(x, z, yHint?)`. 바퀴·발밑 표면은 레이가 맞은 콜라이더의 `userData.surface`를 우선한다.
+- 레벨 0 콜라이더: **D1** = 블록 내부 전부(차도·보도·대지 바닥·광장·공원·호안·안벽·교량)를 구멍 없이 + CityData 경계의 60 m 정적 벽. **D2** = 그 외(해변, 수심 8 m에서 평탄화한 해저, 하천 바닥, 방파제, 경계 밖 지형).
+- 물 규칙(P0): 캐릭터 발이 수면 − 1.2 m 아래 → player가 익수 피해 34/s. 차량 원점이 수면 − 0.8 m 아래 → `inWater`, 엔진 정지, 10초 뒤 `destroyed`(폭발 없음). y < 수면 − 30 m(안전망) → 플레이어는 `city.nearestWalkNode`로 이동, 그 외 엔티티는 디스폰.
+
+### 13.9 입력 소유와 추가 액션
+- 각 액션은 한 시스템만 읽는다. **player**: move*, sprint, jump, crouch, interact, attack, aim, reload, weaponNext/Prev, throttle, brake, steer, handbrake, horn, headlights, radioNext/Prev, job. **camera**: look, camera, lookBehind, photo. **hud**: weaponWheel, phone. **menu**: pause, ui*. **minimap**: map, mapZoom, mapPan.
+- 추가 액션: `uiUp/uiDown/uiLeft/uiRight`(화살표·WASD / D패드·왼쪽 스틱), `uiAccept`(Enter·Space / A), `uiBack`(Esc·Backspace / B), `uiTabPrev/uiTabNext`(Q·E / LB·RB), `mapZoom`(휠 / LT·RT / 핀치), `mapPan`(드래그 / 왼쪽 스틱), `skip`(Space 0.6초 홀드 / A 홀드 / 터치 버튼), `job`(G / 차량에서 B / 터치 문맥 버튼). 컨텍스트 `'cutscene'` 추가(skip·pause만 유효).
+- 모드 설정 주체: `'dead'`는 player(기절)·economy(체포), `'cutscene'`은 `camera.cutscene`만, `'paused'`는 menu·minimap, `'photo'`는 camera. 카메라의 foot/vehicle/aim 전환은 camera가 `player.inVehicle`과 `player.aiming`으로 스스로 정한다.
+- 터치 추가(K): 상시 일시정지 버튼·레이더 탭 = 지도, 도보 재장전(무기 버튼 길게)·시점, 차량 뒤 보기·라디오·`job`, 컷신 건너뛰기, 포토 레이아웃. 탄창이 비면 자동 재장전.
+
+### 13.10 상호작용 (player 소유)
+```ts
+player.addInteractable({ id, position: Vector3 | (() => Vector3), radius = 2, contexts = ['foot'] /* 'foot'|'vehicle' */,
+                         promptKey, auto = false, maxSpeedKmh = 5, priority = 10, enabled?: () => boolean, onInteract() }) → remove()
+player.aiming: boolean
+```
+- 판정은 player가 `update`에서 거리로 한다(게임플레이 트리거에 Rapier 센서를 쓰지 않는다). 매 프레임 승자 1개만 `player.interactable`과 `hud.prompt`에 노출: 뒤집힌 차 세우기 30 > 등록 항목 > 탑승 5 > 하차 0.
+- `interact` 액션은 player만 읽는다. 터치 상호작용 버튼은 `player.interactable != null`일 때 그 프롬프트로 표시.
+
+### 13.11 범죄 → 수배 (§10.4 보충)
+- `crime`은 **가해 측만** 1건당 1회 발행한다(`witnessed` 필드 삭제, heat = 표값 × `severity ?? 1`).
+- 발행자 — weapons: `shotFired`(1초 단위 합침). player: assault / hitAndRun / murder(사망 시 이것만), 피해자가 cop이면 copAssault / copMurder, carjack, vehicleTheft(`vehicle.owner == null`인 빈 차 첫 탑승), propertyDamage(5초 디바운스). police: reckless(경찰 시야 안 과속 ×1.5·적신호 진입, 10초당 1회).
+- heat 변환은 **police만**: 경찰 시야 안이면 즉시. 아니면 목격자 규칙(P0, police 소유) — 범죄 지점 40 m 안에 시야가 닿는 살아 있는 보행자가 있으면 6초 뒤 가산. 둘 다 아니면 무시. `police.reportCrime(type, pos, {severity})`은 판정 없이 즉시 가산(미션·테스트용).
+- `Vehicle.owner: 'player' | 'mission' | null`(spawn 옵션). 플레이어가 운전한 차는 'player'가 된다.
+- `police.wanted`에 `searchRadius`(m), `clearIn`(s) 추가. "차를 바꾼다" = 미목격 상태에서 마지막으로 목격된 차량과 다른 차량에 탑승. 수배 해제는 도색의 효과다.
+
+### 13.12 기절·체포·리스폰 (§10.6 보충)
+- player: 체력 0 → `setMode('dead')`, `time.scale = 0.3`, `player:died {cause}` 발행까지만. police: 체포 조건 성립 → `player:busted {}` 발행과 수배 해제까지만.
+- 이후 전 과정은 **economy(M2)만**: `player.setControl(false)` → 3초 뒤 `gfx.fx.fade` 0→1 → 차량 안이면 `leaveVehicle(true)` → `city.nearestPoi('hospital' | 'police_station')`로 `teleport` → `character.revive(100)` → `police.clear()` → 기절: `env.setTime(+6h)`, 비용 `min(500000, floor(money × 0.05))` / 체포: 비용 `min(800000, floor(money × 0.08))`, `weapons.clearAmmo(character)` → `await world.ready(150)` → `time.scale = 1`, fade 0, `setMode('playing')`, `setControl(true)`, `player:respawn {position}`.
+- hud는 두 이벤트를 구독해 배너를 스스로 띄운다. missions는 두 이벤트에서 `missions.fail`만 호출하고, 재시작 제안은 `player:respawn` 뒤 `menu.confirm`으로.
+- 스텁 economy는 4초 뒤 `spawn.player`로 리스폰시키고 `player:respawn`을 발행한다.
+
+### 13.13 새 게임·저장·`flow` 시스템 (§10.2, §10.12 교체)
+- **시작 위치는 옥상이 아니다**(건물은 속이 찬 프리즘). 플레이어는 `spawn.player`(안가 건물 출입구 앞 보도)에 선다. 옥탑방 옥상은 인트로 컷신 숏(≤ 8초, 건너뛰기 가능)으로만. v1 시작 차량은 항상 `bom`.
+- CityData: `spawn: {player: {x, y, z, heading} /* 풋프린트 밖 ≥ 1.5 m, 보행 그래프 위 */, starterVehicle: {x, y, z, heading}, safehouse /* poi id */}`.
+- 시스템 `flow`(INT 소유): 타이틀 → 새 게임/이어하기, 인트로, 자동 저장, 서비스 워커. 새 게임: `env.setTime(8.5)`, 맑음, `player.teleport(spawn.player)`, `vehicles.spawn('bom', {…starterVehicle, persistent: true, owner: 'player'})` → `game:started {isNew: true}`. 이어하기: `save.loadGame()` → `await world.ready(150)` → `game:started {isNew: false}`(항상 도보로 시작, 위치가 차도·수면이면 `city.nearestWalkNode`로 보정). **스텁 `flow`는 즉시 새 게임을 수행**하므로 `flow`가 없어도 `?autostart=1`로 플레이 가능하다.
+- 플레이가 시작된 뒤의 새 게임·불러오기는 페이지를 `?new=1` / `?continue=1`로 다시 연다(런타임 리셋 훅 없음).
+- 저장 프로바이더 등록 주체: `player`(I) {위치, 체력, 방탄, 무기} · `env`(B) {hours, day, weather} · `vehicles`(F2) `owner === 'player'`인 마지막 운전 차량 1대 · `economy`, `activities`(M2) · `missions`(M1). 같은 이름 중복 등록은 예외.
+- 자동 저장 호출은 flow만: `mission:passed`, 그리고 안전할 때(비수배·비미션·비활동·playing) 5분마다. 안가 취침(M2): 상호작용 → 페이드, `env.setTime(+8h)`, 체력 100, `save.saveGame()`.
+- economy는 `game:started {isNew: true}`에서 money = 150000. missions는 인트로가 끝나면 미션 1을 자동 시작(서 사장 전화 자막). 조작 힌트는 player가 액션별 최초 1회 `hud.prompt`(settings `game.hintsSeen.<action>`).
+
+### 13.14 포토 모드 (camera 소유)
+- camera가 `photo` 입력(F2)과 `onMode('photo')` 진입/종료(카메라 전환, `input.setContext('photo')`, 이전 모드 복원)를 처리한다. 포토 카메라는 플레이어에서 ≤ 8 m(구체 캐스트 충돌).
+- 포토 컨텍스트에서 `attack` = 셔터 → `photo:taken {position, dir, fov}`. `uiBack`/`pause` = 나가기.
+- `camera.photoSees(point, {maxPlayerDist = 15, maxAngleDeg = 20}?) → boolean`. 미션 6과 포토 스팟은 `photo:taken` 시점의 이 값만 쓴다.
+- 패드·터치 진입: 일시정지 메뉴의 '포토 모드' 항목과 상호작용 프롬프트.
+
+### 13.15 추가 API·이벤트
+- weapons: `weapons.defs: Record<id, {id, name:{ko,en}, type, damage, rpm, mag, maxReserve, range, spreadDeg, reloadSec, price}>`, `weapons.current(c) → {id, mag, magSize, reserve, reloading} | null`, `weapons.inventory(c)`(같은 형식 배열), `weapons.clearAmmo(c)`.
+- hud: `hud.setMeter(id, null | {labelKey, value /* 0..1 */, warnBelow?, warnAbove?})`(목표 아래, 동시 2개). menu: `menu.confirm({titleKey, bodyKey?, yesKey, noKey}) → Promise<boolean>`.
+- hud가 스스로 처리하는 이벤트는 `money:changed`, `wanted:changed`, `player:enterVehicle/exitVehicle/damaged/died/busted`, `district:entered`, `radio:changed`, `i18n:changed`뿐. 목표·타이머·미터·임무 배너는 해당 시스템이 hud API로 호출.
+- economy: `economy.stats() → [{key, value, format: 'int'|'money'|'time'|'km'|'pct'}]`, `economy.debt: {total: 38000000, paid}`(빚 진행률 = reason이 mission·activity인 수입 누적 ÷ total).
+- activities: `activities.start(id) → Promise<Result> | null`, `activities.run(kind /* delivery | chauffeur | race | timetrial */, params) → Promise<Result>`, `activities.abort()`. `Result = {result: 'passed'|'failed'|'aborted', reasonKey?, place?, timeSec?, damage?, payout}`. 미션 1·2·5는 `activities.run`을 호출하고 대사·성공 기준·보상만 담당한다(자체 배달·대리·레이스 로직 금지). 미션 중에는 활동 시작 불가, 활동 중에는 미션 의뢰 비활성. 라운드 3에서 M2를 M1보다 먼저.
+- peds: 내장 행동 `wander`(기본), `idle`, `scripted`(두뇌 정지, 호출자가 Character를 직접 조종), `flee`, `follow`. 미등록 이름은 `idle`로 폴백 + 경고. `peds.spawn`으로 만든 NPC와 `persistent` 차량은 링 디스폰·`clearArea` 대상이 아니다.
+- police 전투 행동 opts: `{target = player.character, patrol?, sightRange = 30, fovDeg = 110, hearRange = 25, accuracy = 0.4}`. `npc.alert: 'idle'|'suspicious'|'hostile'`(시야 안 누적 1.5초 뒤 hostile), `npc:alert {npc, state}`.
+- traffic: `createDriver(vehicle, {profile, cruiseKmh?, obeySignals?})`. 프로필 `racer` 추가(최고속의 90%, 신호 무시, 횡가속 0.8 g 기준 코너 감속). `followRoute(route) → Promise<boolean>`.
+- characters: `enterVehicle`은 문에서 1.5 m 넘게 떨어져 있으면 먼저 걸어간다(최대 6초, 실패 시 false). `clips[name].userData = {loop, speed?, upperBody?, additive?}`.
+- buildings: `buildings.facadeMaterial(style) → Material`, `buildings.styles`.
+- 이벤트 추가: `game:started {isNew}`, `photo:taken`, `radio:changed {station}`, `activity:started {id}`, `activity:ended {id, result}`, `npc:alert`. `district:entered`는 player가 `city.districtAt`을 2 Hz로 조회해 바뀔 때 발행. 미션 페이로드: `mission:available {id, giver, position}`, `mission:started {id, title}`, `mission:objective {id, text}`, `mission:passed {id, title, reward}`, `mission:failed {id, title, reasonKey}`.
+- audio가 스스로 구독해 재생: `env:lightning` → thunder, `fx:explosion` → explosion, `wanted:changed` → wanted_up/wanted_clear, `mission:passed/failed` → 스팅어. 그 밖의 소리는 원인 시스템이 `audio.play`.
+
+### 13.16 CityData 추가 (WP-C)
+- POI `type`(고정): `safehouse, garage, gunshop, hospital, police_station, gas, store, giver, story, race_start, timetrial_start, job_delivery, job_chauffeur, taxi_stand, bus_stop, collectible, stunt, photo_spot, landmark`. 스키마에 `pois[].data?`.
+- 고정 id: `giver_seo`(옛골 별빛카센터 앞), `giver_kwak`(새벽항 경찰서 앞), `giver_jio`(PC방 접속 앞), `story_hotel`(은모래 호텔 진입로), `story_fishmarket`(어시장 하역장), `story_warehouse`(어시장에서 차로 ≥ 1.2 km), `story_yard_gate`, `story_container_4071`(통로 폭 ≥ 4 m), `race_haean`.
+- 수량: job_delivery 4, job_chauffeur 3, timetrial_start 4. data: race/timetrial `{via: [[x, z]…], laps}`, stunt `{ramp: {x, y, z, heading}, landing: {x, z, radius}}`, photo_spot `{target: [x, y, z]}`.
+- 랜드마크 대지: `lots[].use = 'landmark'` + POI id `tower, arena, station, cityhall, fishmarket, lighthouse_e, lighthouse_w, ferris`. 건물(E)은 이 대지를 건너뛰고 E2가 짓는다(그래서 프롭 키트 P1에서 `lighthouse`, `ferris_wheel`은 뺀다).
+- `props[].type`은 §9.P 키트 이름만 쓴다. 키트 P0에 `ramp_stunt`(6 × 3.2 × 1.4 m, 컨벡스 콜라이더) 추가. props(D2)는 `propArt.get(type)`이 없는 타입을 종류당 1회 경고 후 건너뛴다.
+
+### 13.17 스텁 보강 (WP-S1)
+- `characterArt` 스텁: §9.G0의 본 계층 전체를 가진 Skeleton + 단순 스킨 메시, `bones` 맵, `attach()`, G0의 모든 클립 이름(walk/jog/sprint는 다리 사인 스윙, 나머지는 정지 포즈).
+- `police`·`economy`·`weapons` 스텁은 최소 상태를 가진다: `setWanted/clear` → `wanted:changed`, `add/spend` → `money:changed`, `give/equip/current/inventory` → 캐릭터별 인벤토리(발사 없음).
+- `activities` 스텁의 `run`은 sim 2초 뒤 `{result: 'passed', place: 1, timeSec: 0, damage: 0, payout: 0}`.
+- 스텁 ground는 `buildTestYard(group)`를 export한다.
+
+### 13.18 소유권 보충 (§5.3)
+- 더 구체적인 경로가 우선한다. S2의 `tools/**`·`tests/**`에서 `tools/citymap.mjs`, `tools/modelgen/{vehicles,characters,props}/**`, 각 WP의 테스트는 제외.
+- 모든 WP는 `tests/<자기 시스템>.*.test.mjs`와 `dev/<자기 시스템>*.html`을 추가로 소유한다. F1·G1은 `assets/textures/{vehicles|characters}/**`도 소유.
+- 빈 css 파일은 생성 즉시 S2(`fonts.css`)·K(나머지) 소유. K2의 스타일은 자기 JS가 `<style>`로 주입.
+- INT 소유: `sw.js`, `src/game/flow/**`, 코어. INT는 라운드 3 **다음** 단독 단계에서만 다른 WP 파일을 고친다.
+- M1·M2 수용 추가: 미션 1–6(M1), 상점·리스폰·활동 각 1종(M2)을 `__bp` 스크립트로 완주하는 테스트 통과.

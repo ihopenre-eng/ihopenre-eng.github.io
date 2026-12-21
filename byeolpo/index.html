@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>별포 BYEOLPO</title>
+<meta name="description" content="밤이 내리면, 항구가 깨어난다. 설치 없이 브라우저에서 즐기는 오리지널 3D 오픈월드 액션.">
+<meta name="theme-color" content="#0B1220">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="별포">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="assets/icons/app-192.png">
+<link rel="apple-touch-icon" href="assets/icons/app-180.png">
+<link rel="stylesheet" href="css/fonts.css">
+<link rel="stylesheet" href="css/boot.css">
+<link rel="stylesheet" href="css/hud.css">
+<link rel="stylesheet" href="css/menu.css">
+<link rel="stylesheet" href="css/touch.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three/build/three.module.js",
+    "three/addons/": "./vendor/three/examples/jsm/",
+    "rapier": "./vendor/rapier/rapier.mjs"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="game" tabindex="0" aria-label="별포 BYEOLPO"></canvas>
+<div id="ui-root"></div>
+
+<div id="boot" role="status" aria-live="polite">
+  <div class="boot-sky" aria-hidden="true"></div>
+  <div class="boot-plate">
+    <h1 id="boot-title">별포<span>BYEOLPO</span></h1>
+    <div class="boot-track"><div id="boot-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div></div>
+    <p id="boot-label">불러오는 중</p>
+    <p id="boot-tip"></p>
+  </div>
+</div>
+
+<div id="fatal" role="alert" hidden>
+  <div class="fatal-plate">
+    <h2 id="fatal-title">실행할 수 없습니다</h2>
+    <p id="fatal-message"></p>
+    <p id="fatal-hint"></p>
+    <pre id="fatal-detail"></pre>
+    <button id="fatal-reload" type="button">새로 고침</button>
+  </div>
+</div>
+
+<noscript><p class="bp-noscript">별포는 자바스크립트와 WebGL2가 필요합니다. · BYEOLPO needs JavaScript and WebGL2.</p></noscript>
+
+<script type="module">
+  // Shown when the entry module itself cannot be loaded (old browser, file:// origin, bad deploy):
+  // src/boot.js draws the same screen for every later failure.
+  const fatal = (err) => {
+    const box = document.getElementById('fatal');
+    const msg = document.getElementById('fatal-message');
+    if (!box || !box.hidden) return;
+    if (msg) msg.textContent = String((err && err.message) || err);
+    const hint = document.getElementById('fatal-hint');
+    if (hint) hint.textContent = location.protocol === 'file:'
+      ? '파일을 직접 열면 실행되지 않습니다. 웹 서버로 열어 주세요 (npm run serve).'
+      : '최신 브라우저(WebGL2, ES 모듈 지원)에서 다시 열어 주세요.';
+    const btn = document.getElementById('fatal-reload');
+    if (btn) btn.onclick = () => location.reload();
+    box.hidden = false;
+    document.getElementById('boot').hidden = true;
+  };
+  import('./src/boot.js')
+    .then((m) => m.boot({ params: new URLSearchParams(location.search) }))
+    .catch((err) => {
+      console.error(err);
+      fatal(err);
+    });
+</script>
+</body>
+</html>

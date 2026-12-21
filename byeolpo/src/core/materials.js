@@ -45,15 +45,18 @@ import { Material } from 'three';
  *           Apply to every registered material now and later. Re-adding a key replaces it.
  * @property {(key: string) => void} removeGlobalPatch
  * @property {<T extends import('three').Material>(mat: T) => T} clone
- *           `mat.clone()` that also carries the local patches and the registration.
+ *           `mat.clone()` that also carries the local patches and the registration, and keeps
+ *           shared global uniforms shared (plain `ShaderMaterial.clone()` deep-copies them).
  * @property {(mat: import('three').Material) => RegisterOpts} optsOf
  * @property {(mat: import('three').Material) => string[]} patchKeys   local patch keys (debugging)
  * @property {string[]} globalKeys
  * @property {() => void} refresh                         force every registered material to recompile
+ * @property {string|null} owner                          Loader only: tag given to global patches added from now on.
+ * @property {(tag: string) => number} removeOwned        Loader only: remove the global patches carrying `tag`.
  */
 
 /**
- * @param {{shaderlib?: {fogVersion: number}}} [deps]
+ * @param {{shaderlib?: {fogVersion: number, wireUniforms?: Function, isShared?: (u: any) => boolean}}} [deps]
  * @returns {Materials}
  */
 export function createMaterials(deps = {}) {
@@ -63,8 +66,14 @@ export function createMaterials(deps = {}) {
   const states = new WeakMap();
   /** @type {Map<string, GlobalPatch>} */
   const globals = new Map();
+  let owner = null;
   let globalVersion = 0;
   const EMPTY_OPTS = Object.freeze({});
+
+  /** true for the hook a material inherits from its class (three copies it in Material.copy). */
+  function isProtoHook(mat, fn) {
+    return fn === Object.getPrototypeOf(mat).onBeforeCompile;
+  }
 
   function fnId(fn) {
     // Stable short id for a foreign hook (mirrors three's default: keyed by source text).
@@ -93,7 +102,7 @@ export function createMaterials(deps = {}) {
     states.set(mat, st);
 
     // Adopt a hook that was assigned before the registry saw this material.
-    if (Object.prototype.hasOwnProperty.call(mat, 'onBeforeCompile') && typeof mat.onBeforeCompile === 'function') {
+    if (Object.prototype.hasOwnProperty.call(mat, 'onBeforeCompile') && typeof mat.onBeforeCompile === 'function' && !isProtoHook(mat, mat.onBeforeCompile)) {
       st.userHook = mat.onBeforeCompile;
       st.userHookId = fnId(st.userHook);
     }
@@ -102,6 +111,8 @@ export function createMaterials(deps = {}) {
     }
 
     const composed = function (shader, renderer) {
+      // An own hook shadows ShaderMaterial.prototype's auto-wiring, so do it here.
+      if (mat.isShaderMaterial && deps.shaderlib && deps.shaderlib.wireUniforms) deps.shaderlib.wireUniforms(mat, shader);
       if (st.userHook) st.userHook.call(mat, shader, renderer);
       for (const p of st.local.values()) p.hook.call(mat, shader, renderer);
       if (st.registered) {
@@ -120,7 +131,7 @@ export function createMaterials(deps = {}) {
       },
       set(fn) {
         if (fn === composed) return;
-        st.userHook = typeof fn === 'function' && fn !== Material.prototype.onBeforeCompile ? fn : null;
+        st.userHook = typeof fn === 'function' && fn !== Material.prototype.onBeforeCompile && !isProtoHook(mat, fn) ? fn : null;
         st.userHookId = st.userHook ? fnId(st.userHook) : '';
         st.version++;
         mat.needsUpdate = true;
@@ -223,7 +234,7 @@ export function createMaterials(deps = {}) {
     },
     addGlobalPatch(key, patch) {
       if (!patch || typeof patch.hook !== 'function') throw new TypeError('materials.addGlobalPatch("' + key + '"): needs {hook}');
-      globals.set(key, { hook: patch.hook, defines: patch.defines || null, filter: patch.filter || null });
+      globals.set(key, /** @type {any} */ ({ hook: patch.hook, defines: patch.defines || null, filter: patch.filter || null, owner }));
       globalVersion++;
       for (const mat of all) {
         const st = states.get(mat);
@@ -244,6 +255,12 @@ export function createMaterials(deps = {}) {
       const src = states.get(mat);
       // Material.copy() does not carry hooks, so rebuild them on the copy.
       const copy = /** @type {any} */ (mat.clone());
+      // ShaderMaterial.copy() deep-clones uniforms, which would detach the shared globals
+      // (uTime, fog ...) from their owners: point the copy back at the shared objects.
+      const mu = /** @type {any} */ (mat).uniforms;
+      if (mu && copy.uniforms && deps.shaderlib && deps.shaderlib.isShared) {
+        for (const k of Object.keys(mu)) if (deps.shaderlib.isShared(mu[k])) copy.uniforms[k] = mu[k];
+      }
       if (src) {
         const st = getState(copy);
         st.userHook = src.userHook;
@@ -269,6 +286,21 @@ export function createMaterials(deps = {}) {
     refresh() {
       globalVersion++;
       for (const mat of all) mat.needsUpdate = true;
+    },
+    get owner() {
+      return owner;
+    },
+    set owner(tag) {
+      owner = tag === undefined ? null : tag;
+    },
+    removeOwned(tag) {
+      let n = 0;
+      for (const [key, g] of [...globals]) {
+        if (/** @type {any} */ (g).owner !== tag) continue;
+        api.removeGlobalPatch(key);
+        n++;
+      }
+      return n;
     },
   };
   return api;

@@ -1,0 +1,285 @@
+/* 별포 BYEOLPO — boot.css  (WP-S1 initial version; WP-K takes it over)
+ *
+ * Page frame (canvas, #ui-root), the boot screen (#boot), the fatal error screen (#fatal) and the
+ * context-loss notice (#bp-notice). Fonts and --bp-font-* come from css/fonts.css.
+ *
+ * Stacking:  #game 0 · gfx overlays 5 · #ui-root 10 · #bp-notice 60 · #boot 100 · #fatal 200
+ * #ui-root lets pointer events fall through to the canvas; UI that wants them sets
+ * `pointer-events: auto` on its own elements.
+ */
+
+:root {
+  --bp-navy: #0B1220;
+  --bp-teal: #19C3B1;
+  --bp-amber: #FFB547;
+  --bp-coral: #FF5A4F;
+  --bp-paper: #F2F0EA;
+  --bp-safe-t: env(safe-area-inset-top, 0px);
+  --bp-safe-r: env(safe-area-inset-right, 0px);
+  --bp-safe-b: env(safe-area-inset-bottom, 0px);
+  --bp-safe-l: env(safe-area-inset-left, 0px);
+}
+
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bp-navy);
+}
+
+body {
+  color: var(--bp-paper);
+  font-family: var(--bp-font-body, system-ui, sans-serif);
+  font-size: 16px;
+  line-height: 1.5;
+  word-break: keep-all; /* Korean wraps between words, not between syllables */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
+}
+
+/* an author `display` would otherwise beat the `hidden` attribute */
+[hidden] { display: none !important; }
+
+#game {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+  touch-action: none;
+  background: var(--bp-navy);
+}
+
+#ui-root {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* ---- boot screen ---------------------------------------------------------------------------- */
+
+#boot {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: flex-end;
+  background: var(--bp-navy);
+  opacity: 1;
+  transition: opacity 500ms ease-out;
+}
+
+#boot.done {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* dusk over the water: a low amber glow, the horizon line and its reflection.
+   The horizon stays above the title block on every viewport (the block is at most 56% tall). */
+.boot-sky {
+  --horizon: 42%;
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(to bottom, transparent calc(var(--horizon) - 1px), rgba(255, 181, 71, 0.55) calc(var(--horizon) - 1px), rgba(255, 181, 71, 0.55) var(--horizon), transparent var(--horizon)),
+    radial-gradient(120% 46% at 72% var(--horizon), rgba(255, 181, 71, 0.13), transparent 70%),
+    radial-gradient(90% 60% at 20% 0%, rgba(25, 195, 177, 0.10), transparent 70%),
+    linear-gradient(to bottom, #0B1220 0%, #101B30 var(--horizon), #080D18 var(--horizon), #0B1220 100%);
+}
+
+.boot-plate {
+  position: relative;
+  box-sizing: border-box;
+  width: min(34rem, 100%);
+  padding: 0 calc(clamp(1.25rem, 5vw, 4rem) + var(--bp-safe-r)) calc(clamp(1.25rem, 7vh, 4rem) + var(--bp-safe-b))
+    calc(clamp(1.25rem, 5vw, 4rem) + var(--bp-safe-l));
+}
+
+#boot-title {
+  margin: 0 0 1.1rem;
+  font-family: var(--bp-font-display, sans-serif);
+  font-size: clamp(3.5rem, 15vh, 7rem);
+  font-weight: 400;
+  font-synthesis: none;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--bp-paper);
+}
+
+#boot-title span {
+  display: block;
+  margin-top: 0.7rem;
+  padding-bottom: 0.7rem;
+  width: max-content;
+  font-family: var(--bp-font-head, sans-serif);
+  font-size: clamp(0.85rem, 2.6vh, 1.15rem);
+  letter-spacing: 0.62em;
+  color: var(--bp-teal);
+  border-bottom: 2px solid var(--bp-teal);
+}
+
+/* road-sign chevron cut: both ends slanted 12 degrees */
+.boot-track {
+  height: 6px;
+  overflow: hidden;
+  background: rgba(242, 240, 234, 0.14);
+  transform: skewX(-12deg);
+}
+
+#boot-bar {
+  width: 100%;
+  height: 100%;
+  background: var(--bp-teal);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform 200ms ease-out;
+}
+
+#boot-label {
+  margin: 0.7rem 0 0;
+  min-height: 1.5em;
+  font-family: var(--bp-font-head, sans-serif);
+  font-synthesis: none;
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+  color: var(--bp-paper);
+}
+
+#boot-tip {
+  margin: 0.35rem 0 0;
+  min-height: 1.5em;
+  font-size: 0.875rem;
+  color: rgba(242, 240, 234, 0.62);
+}
+
+/* ---- fatal error screen --------------------------------------------------------------------- */
+
+#fatal {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: calc(1.25rem + var(--bp-safe-t)) calc(1.25rem + var(--bp-safe-r)) calc(1.25rem + var(--bp-safe-b)) calc(1.25rem + var(--bp-safe-l));
+  background: var(--bp-navy);
+  -webkit-user-select: text;
+  user-select: text;
+  touch-action: auto;
+}
+
+.fatal-plate {
+  box-sizing: border-box;
+  width: min(40rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 1.5rem 1.6rem 1.6rem;
+  border-left: 3px solid var(--bp-coral);
+  border-radius: 4px;
+  background: rgba(242, 240, 234, 0.05);
+  box-shadow: inset 0 1px 0 rgba(242, 240, 234, 0.08);
+}
+
+#fatal-title {
+  margin: 0 0 0.6rem;
+  font-family: var(--bp-font-display, sans-serif);
+  font-size: 1.7rem;
+  font-weight: 400;
+  font-synthesis: none;
+  line-height: 1.2;
+  color: var(--bp-coral);
+}
+
+#fatal-message {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+#fatal-hint {
+  margin: 0 0 0.9rem;
+  font-size: 0.875rem;
+  color: rgba(242, 240, 234, 0.68);
+}
+
+#fatal-detail {
+  margin: 0 0 1.1rem;
+  max-height: 9.5rem;
+  overflow: auto;
+  font-family: var(--bp-font-mono, monospace);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgba(242, 240, 234, 0.5);
+}
+
+#fatal-detail:empty { display: none; }
+
+#fatal-reload {
+  min-width: 9rem;
+  min-height: 44px;
+  padding: 0 1.4rem;
+  border: 0;
+  border-radius: 4px;
+  font-family: var(--bp-font-head, sans-serif);
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+  color: var(--bp-navy);
+  background: var(--bp-teal);
+  cursor: pointer;
+  transition: background-color 150ms ease-out;
+}
+
+#fatal-reload:hover,
+#fatal-reload:focus-visible {
+  background: var(--bp-amber);
+  outline: none;
+}
+
+/* ---- notices -------------------------------------------------------------------------------- */
+
+#bp-notice {
+  position: fixed;
+  left: 50%;
+  top: calc(1rem + var(--bp-safe-t));
+  z-index: 60;
+  box-sizing: border-box;
+  max-width: min(36rem, calc(100% - 2rem));
+  padding: 0.6rem 1rem;
+  border-left: 3px solid var(--bp-amber);
+  border-radius: 4px;
+  font-size: 0.9rem;
+  color: var(--bp-paper);
+  background: rgba(11, 18, 32, 0.78);
+  box-shadow: inset 0 1px 0 rgba(242, 240, 234, 0.08);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.bp-noscript {
+  position: fixed;
+  inset: auto 0 0 0;
+  z-index: 300;
+  margin: 0;
+  padding: 1rem;
+  text-align: center;
+  color: var(--bp-paper);
+  background: var(--bp-navy);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #boot, #boot-bar, #fatal-reload { transition: none; }
+}

@@ -87,8 +87,9 @@ vec4 bake( vec2 uv ) {
  */
 
 /**
- * @param {{renderer?: import('three').WebGLRenderer|null, quality?: {textureScale: number, anisotropy: number}, canvas?: HTMLCanvasElement|null}} ctx
- *        the game context (renderer is read lazily: gfx creates it during its init)
+ * @param {{renderer?: import('three').WebGLRenderer|null, quality?: {textureScale: number, anisotropy: number}, canvas?: HTMLCanvasElement|null, headless?: boolean}} ctx
+ *        the game context (renderer is read lazily: gfx creates it during its init). With
+ *        `ctx.headless` every call returns a neutral 1×1 placeholder texture.
  * @returns {TexGen}
  */
 export function createTexGen(ctx) {
@@ -161,7 +162,7 @@ export function createTexGen(ctx) {
   function bakeInternal(opts, uniformsFn) {
     if (!opts || typeof opts.fragment !== 'string') throw new TypeError('texgen.bake: `fragment` (GLSL string) is required');
     if (!ctx.renderer) {
-      if (typeof document === 'undefined') return placeholder(opts.name);
+      if (ctx.headless || typeof document === 'undefined') return placeholder(opts.name);
       throw new Error('texgen.bake: no renderer yet (gfx must init first; bake in your init(), not at module load)');
     }
     const [w, h] = dims(opts.size === undefined ? 512 : opts.size);
@@ -233,7 +234,7 @@ export function createTexGen(ctx) {
       );
     },
     canvas(w, h, draw, opts = {}) {
-      if (typeof document === 'undefined') return /** @type {any} */ (placeholder(opts.name));
+      if (ctx.headless || typeof document === 'undefined') return /** @type {any} */ (placeholder(opts.name));
       const cw = Math.max(1, Math.min(MAX_SIZE, Math.round(w)));
       const ch = Math.max(1, Math.min(MAX_SIZE, Math.round(h)));
       const canvas = document.createElement('canvas');

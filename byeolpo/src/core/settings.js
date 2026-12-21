@@ -76,13 +76,14 @@ function deepMerge(target, src) {
 
 /**
  * Wrap localStorage so that private mode / Node / quota errors degrade to an in-memory store.
+ * @param {{memoryOnly?: boolean}} [opts]  memoryOnly: never touch localStorage (headless tests)
  * @returns {{get(k: string): string|null, set(k: string, v: string): boolean, remove(k: string): void, persistent: boolean}}
  */
-export function createStorage() {
+export function createStorage(opts = {}) {
   /** @type {Storage|null} */
   let ls = null;
   try {
-    if (typeof localStorage !== 'undefined') {
+    if (!opts.memoryOnly && typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       localStorage.setItem('byeolpo.__probe', '1');
       localStorage.removeItem('byeolpo.__probe');
       ls = localStorage;

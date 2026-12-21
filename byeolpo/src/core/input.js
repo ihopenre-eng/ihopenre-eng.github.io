@@ -1,11 +1,20 @@
 // 별포 BYEOLPO — core/input.js
-// Abstract action input (`ctx.input`, GAME_PROMPT §6.6). Game code asks for ACTIONS
-// ('jump', 'throttle'), never for keys. Devices: 'kbm' | 'gamepad' | 'touch' (auto-switches to
-// the last one used). Contexts select which bindings are live: 'foot' | 'vehicle' | 'menu' |
-// 'map' | 'photo' (set by player/menu through setContext).
+// Abstract action input (`ctx.input`, GAME_PROMPT §6.6, §13.5, §13.9). Game code asks for
+// ACTIONS ('jump', 'throttle'), never for keys. Devices: 'kbm' | 'gamepad' | 'touch'
+// (auto-switches to the last one used). Contexts select which bindings are live:
+// 'foot' | 'vehicle' | 'menu' | 'map' | 'photo' | 'cutscene' (set through setContext).
 //
-// Sign conventions: moveX +1 = right, moveY +1 = forward, steer +1 = right,
-// throttle/brake 0..1, look.x + = turn right, look.y + = look down (screen space).
+// Sign conventions (§13.5): moveX +1 = right, moveY +1 = forward, steer +1 = right,
+// throttle/brake 0..1. `look` is a per-frame increment in RADIANS: x + = turn right (yaw
+// decreases), y + = look down. Mouse, stick and touch are converted here, with the user
+// sensitivities applied; invert-Y and aim slow-down are the camera's business.
+//
+// Who reads what (§13.9) — every action has exactly one reader:
+//   player   move*, sprint, jump, crouch, interact, attack, aim, reload, weaponNext/Prev,
+//            throttle, brake, steer, handbrake, horn, headlights, radioNext/Prev, job
+//   camera   look, lookX/lookY, camera, lookBehind, photo (+ the photo context)
+//   hud      weaponWheel, phone          menu     pause, ui*, skip (cutscene: camera.cutscene)
+//   minimap  map, mapZoom, mapPan*
 //
 // pressed()/released() are edge-exact in both worlds: read from update/lateUpdate they mean
 // "since the previous frame"; read from fixedUpdate/postPhysics they mean "since the previous
@@ -13,9 +22,17 @@
 
 const PAD_DEADZONE = 0.16;
 const PAD_TRIGGER_DEADZONE = 0.06;
-const PAD_LOOK_SPEED = 900;      // px-equivalent per second at full stick deflection
 const DIGITAL_THRESHOLD = 0.5;
 const DEVICE_SWITCH_MOUSE_PX = 6;
+/** look conversion at sensitivity 1 */
+const MOUSE_RAD_PER_PX = 0.0022;
+const TOUCH_RAD_PER_PX = 0.0045;
+const PAD_LOOK_RATE = 2.9;        // rad/s at full right-stick deflection
+/** one wheel notch feeds a `wheelAxis` binding for this long (s), like a short trigger pull */
+const WHEEL_AXIS_HOLD = 0.09;
+const WHEEL_AXIS_HOLD_MAX = 0.45;
+const SKIP_HOLD_SEC = 0.6;
+const FALLBACK_DT = 1 / 60;
 
 // Standard gamepad mapping indices.
 const PB = { A: 0, B: 1, X: 2, Y: 3, LB: 4, RB: 5, LT: 6, RT: 7, SELECT: 8, START: 9, L3: 10, R3: 11, UP: 12, DOWN: 13, LEFT: 14, RIGHT: 15 };
@@ -27,10 +44,14 @@ const PA = { LX: 0, LY: 1, RX: 2, RY: 3 };
  * @property {string[]} [keys]                 KeyboardEvent.code values → +1
  * @property {string[]} [neg]                  codes → −1 (axes)
  * @property {number[]} [mouse]                mouse buttons (0 left, 1 middle, 2 right)
- * @property {1|-1} [wheel]                    one-frame pulse per wheel notch in this direction (1 = down/away)
- * @property {number[]} [pad]                  gamepad buttons (analog value when available)
+ * @property {1|-1} [wheel]                    one-frame pulse per wheel notch in this direction (1 = down/toward you)
+ * @property {1|-1} [wheelAxis]                axis fed by the wheel: sign of "wheel down" (each notch holds ±1 for ~0.09 s)
+ * @property {number[]} [pad]                  gamepad buttons (analog value when available) → +
+ * @property {number[]} [padNeg]               gamepad buttons → − (axes)
  * @property {[number, number]} [padAxis]      [axis index, sign]
- * @property {boolean} [analog]                true: axis in −1..1 / 0..1; false (default): digital action
+ * @property {boolean} [analog]                true: axis in −1..1 / 0..1; false (default): digital action (never negative)
+ * @property {number} [hold]                   seconds the device source must be held before the action fires
+ *                                             (`input.holdProgress(name)` gives 0..1 for a ring). Virtual input skips it.
  */
 
 /** Bindings shared by the 'foot' and 'vehicle' contexts. */
@@ -43,14 +64,20 @@ const COMMON = {
   phone: { keys: ['KeyT'], pad: [PB.DOWN] },
   attack: { mouse: [0] },
   aim: { mouse: [2] },
+  // raw right-stick deflection for cameras that want their own response curve
+  lookX: { padAxis: [PA.RX, 1], analog: true },
+  lookY: { padAxis: [PA.RY, 1], analog: true },
 };
+
+const MOVE_X = { keys: ['KeyD', 'ArrowRight'], neg: ['KeyA', 'ArrowLeft'], padAxis: [PA.LX, 1], analog: true };
+const MOVE_Y = { keys: ['KeyW', 'ArrowUp'], neg: ['KeyS', 'ArrowDown'], padAxis: [PA.LY, -1], analog: true };
 
 /** @type {Record<string, Record<string, Binding>>} */
 const DEFAULT_BINDINGS = {
   foot: {
     ...COMMON,
-    moveX: { keys: ['KeyD', 'ArrowRight'], neg: ['KeyA', 'ArrowLeft'], padAxis: [PA.LX, 1], analog: true },
-    moveY: { keys: ['KeyW', 'ArrowUp'], neg: ['KeyS', 'ArrowDown'], padAxis: [PA.LY, -1], analog: true },
+    moveX: MOVE_X,
+    moveY: MOVE_Y,
     sprint: { keys: ['ShiftLeft', 'ShiftRight'], pad: [PB.A] },
     jump: { keys: ['Space'], pad: [PB.X] },
     crouch: { keys: ['ControlLeft', 'ControlRight'], pad: [PB.L3] },
@@ -61,6 +88,7 @@ const DEFAULT_BINDINGS = {
     weaponNext: { keys: ['KeyE'], wheel: 1, pad: [PB.RIGHT] },
     weaponPrev: { keys: ['KeyQ'], wheel: -1, pad: [PB.LEFT] },
     weaponWheel: { keys: ['Tab'], pad: [PB.LB] },
+    job: { keys: ['KeyG'] },
   },
   vehicle: {
     ...COMMON,
@@ -73,13 +101,14 @@ const DEFAULT_BINDINGS = {
     radioNext: { keys: ['KeyE'], pad: [PB.RIGHT] },
     radioPrev: { keys: ['KeyQ'], pad: [PB.LEFT] },
     interact: { keys: ['KeyF'], pad: [PB.Y] },
+    job: { keys: ['KeyG'], pad: [PB.B] },
   },
   // Esc is `uiBack` here (not `pause`) so one key never both steps back and closes the menu.
   menu: {
-    uiUp: { keys: ['ArrowUp', 'KeyW'], pad: [PB.UP] },
-    uiDown: { keys: ['ArrowDown', 'KeyS'], pad: [PB.DOWN] },
-    uiLeft: { keys: ['ArrowLeft', 'KeyA'], pad: [PB.LEFT] },
-    uiRight: { keys: ['ArrowRight', 'KeyD'], pad: [PB.RIGHT] },
+    uiUp: { keys: ['ArrowUp', 'KeyW'], pad: [PB.UP], padAxis: [PA.LY, -1] },
+    uiDown: { keys: ['ArrowDown', 'KeyS'], pad: [PB.DOWN], padAxis: [PA.LY, 1] },
+    uiLeft: { keys: ['ArrowLeft', 'KeyA'], pad: [PB.LEFT], padAxis: [PA.LX, -1] },
+    uiRight: { keys: ['ArrowRight', 'KeyD'], pad: [PB.RIGHT], padAxis: [PA.LX, 1] },
     uiAccept: { keys: ['Enter', 'NumpadEnter', 'Space'], pad: [PB.A] },
     uiBack: { keys: ['Escape', 'Backspace'], pad: [PB.B] },
     uiTabPrev: { keys: ['KeyQ'], pad: [PB.LB] },
@@ -89,53 +118,78 @@ const DEFAULT_BINDINGS = {
     pause: { keys: ['KeyP'], pad: [PB.START] },
   },
   map: {
-    moveX: { keys: ['KeyD', 'ArrowRight'], neg: ['KeyA', 'ArrowLeft'], padAxis: [PA.LX, 1], analog: true },
-    moveY: { keys: ['KeyW', 'ArrowUp'], neg: ['KeyS', 'ArrowDown'], padAxis: [PA.LY, -1], analog: true },
-    zoomIn: { keys: ['KeyE', 'Equal', 'NumpadAdd'], wheel: -1, pad: [PB.RT] },
-    zoomOut: { keys: ['KeyQ', 'Minus', 'NumpadSubtract'], wheel: 1, pad: [PB.LT] },
+    // mapZoom: + = zoom in; integrate with time.realDt (keys/triggers hold, wheel pulses)
+    mapZoom: { keys: ['KeyE', 'Equal', 'NumpadAdd'], neg: ['KeyQ', 'Minus', 'NumpadSubtract'], wheelAxis: -1, pad: [PB.RT], padNeg: [PB.LT], analog: true },
+    // mapPanX/Y: pan rate from keys / left stick (x + = east, y + = north); mapPan: drag button
+    mapPanX: MOVE_X,
+    mapPanY: MOVE_Y,
+    mapPan: { mouse: [0] },
+    moveX: MOVE_X,
+    moveY: MOVE_Y,
     uiAccept: { keys: ['Enter', 'NumpadEnter', 'Space'], pad: [PB.A] },
     uiBack: { keys: ['Escape', 'Backspace'], pad: [PB.B] },
+    uiTabPrev: { pad: [PB.LB] },
+    uiTabNext: { pad: [PB.RB] },
     map: { keys: ['KeyM'], pad: [PB.SELECT] },
     pause: { keys: ['KeyP'], pad: [PB.START] },
   },
   photo: {
-    moveX: { keys: ['KeyD', 'ArrowRight'], neg: ['KeyA', 'ArrowLeft'], padAxis: [PA.LX, 1], analog: true },
-    moveY: { keys: ['KeyW', 'ArrowUp'], neg: ['KeyS', 'ArrowDown'], padAxis: [PA.LY, -1], analog: true },
-    moveZ: { keys: ['KeyE', 'Space'], neg: ['KeyQ', 'ControlLeft'], pad: [PB.RT], analog: true },
-    sprint: { keys: ['ShiftLeft', 'ShiftRight'], pad: [PB.A] },
+    moveX: MOVE_X,
+    moveY: MOVE_Y,
+    moveZ: { keys: ['KeyE', 'Space'], neg: ['KeyQ', 'ControlLeft'], pad: [PB.RT], padNeg: [PB.LT], analog: true },
+    sprint: { keys: ['ShiftLeft', 'ShiftRight'], pad: [PB.L3] },
     rollLeft: { keys: ['KeyZ'], pad: [PB.LB] },
     rollRight: { keys: ['KeyX'], pad: [PB.RB] },
     zoomIn: { keys: ['Equal', 'NumpadAdd'], wheel: -1, pad: [PB.UP] },
     zoomOut: { keys: ['Minus', 'NumpadSubtract'], wheel: 1, pad: [PB.DOWN] },
-    uiAccept: { keys: ['Enter', 'NumpadEnter'], pad: [PB.X] },
-    uiBack: { keys: ['Escape'], pad: [PB.B] },
-    photo: { keys: ['F2'], pad: [PB.START] },
+    attack: { mouse: [0], keys: ['Enter', 'NumpadEnter'], pad: [PB.A] },   // shutter (§13.14)
+    uiBack: { keys: ['Escape', 'Backspace'], pad: [PB.B] },
+    pause: { keys: ['KeyP'], pad: [PB.START] },
+    photo: { keys: ['F2'] },
     camera: { keys: ['KeyV'], pad: [PB.R3] },
+    lookX: { padAxis: [PA.RX, 1], analog: true },
+    lookY: { padAxis: [PA.RY, 1], analog: true },
+  },
+  // Only skip and pause mean anything while a cutscene plays (§13.9).
+  cutscene: {
+    skip: { keys: ['Space', 'Enter'], pad: [PB.A], hold: SKIP_HOLD_SEC },
+    pause: { keys: ['Escape', 'KeyP'], pad: [PB.START] },
   },
 };
 
-export const CONTEXTS = Object.freeze(['foot', 'vehicle', 'menu', 'map', 'photo']);
+export const CONTEXTS = Object.freeze(['foot', 'vehicle', 'menu', 'map', 'photo', 'cutscene']);
+/** contexts that produce `look` from mouse / right stick */
 const LOOK_CONTEXTS = new Set(['foot', 'vehicle', 'photo']);
+/** contexts in which the game owns keyboard and pointer (pointer lock is kept) */
+const GAME_CONTEXTS = new Set(['foot', 'vehicle', 'photo', 'cutscene']);
 
 /**
+ * @typedef {'foot'|'vehicle'|'menu'|'map'|'photo'|'cutscene'} InputContext
+ *
  * @typedef {Object} Input
  * @property {(name: string) => number} axis       analog value of an action (digital actions give 0/1).
- *           'moveX','moveY','steer' are −1..1; 'throttle','brake' 0..1
+ *           'moveX','moveY','steer','mapZoom','mapPanX/Y','lookX/Y' are −1..1; 'throttle','brake' 0..1
  * @property {(name: string) => boolean} down      held right now
  * @property {(name: string) => boolean} pressed   went down since the previous frame (or fixed step, see file header)
  * @property {(name: string) => boolean} released  went up since the previous frame (or fixed step)
- * @property {{x: number, y: number}} look         view delta of this frame in px-equivalents with the
- *           user sensitivity applied (mouse px, stick × 900 px/s, addLook). Camera converts to radians.
+ * @property {{x: number, y: number}} look         view increment of this frame in RADIANS (x + = right,
+ *           y + = down), sensitivities applied. Zero outside the foot/vehicle/photo contexts.
+ * @property {{x: number, y: number}} pan          drag of this frame in CSS px while `mapPan` is down
+ *           (mouse) plus whatever `addPan` received (touch). x + = right, y + = down.
  * @property {(name: string, value: number|boolean) => void} setVirtual
  *           Inject a value for an action (touch UI, tests). It stays until set again; 0/false releases.
- *           Virtual values ignore the current context. A set→clear within one frame still yields a press.
+ *           Virtual values ignore the current context and `hold`. A set→clear within one frame still yields a press.
  * @property {() => void} clearVirtual             release every virtual input
- * @property {(dx: number, dy: number) => void} addLook   add to this frame's look delta (touch drag); no sensitivity applied
+ * @property {(dx: number, dy: number, radians?: boolean) => void} addLook
+ *           Add to this frame's look. Default unit: CSS px of a touch drag (converted with
+ *           `controls.touchSens`); pass `radians = true` to add radians as they are (tests, gyro).
+ * @property {(dx: number, dy: number) => void} addPan    add to this frame's `pan` (CSS px)
+ * @property {(name: string) => number} holdProgress      0..1 progress of a `hold` binding (e.g. 'skip')
  * @property {'kbm'|'gamepad'|'touch'} device
  * @property {(d: 'kbm'|'gamepad'|'touch') => void} setDevice
- * @property {'foot'|'vehicle'|'menu'|'map'|'photo'} context
- * @property {(c: 'foot'|'vehicle'|'menu'|'map'|'photo') => void} setContext
- *           foot ↔ vehicle keeps held inputs alive. Entering or leaving menu/map/photo makes every
+ * @property {InputContext} context
+ * @property {(c: InputContext) => void} setContext
+ *           foot ↔ vehicle keeps held inputs alive. Entering or leaving any other context makes every
  *           button that is physically held at that moment wait for a release (no phantom presses).
  * @property {() => void} requestPointerLock       call from a user gesture
  * @property {() => void} exitPointerLock
@@ -155,11 +209,11 @@ const LOOK_CONTEXTS = new Set(['foot', 'vehicle', 'photo']);
 
 /**
  * @param {{canvas?: HTMLElement|null, events?: import('./events.js').Events, settings?: import('./settings.js').Settings,
- *          time?: {dt: number}, config?: {touchDevice?: boolean}}} ctx
+ *          time?: {realDt: number}, config?: {touchDevice?: boolean}, headless?: boolean}} ctx
  * @returns {Input}
  */
 export function createInput(ctx) {
-  const hasDom = typeof window !== 'undefined' && typeof document !== 'undefined';
+  const hasDom = !ctx.headless && typeof window !== 'undefined' && typeof document !== 'undefined';
   const canvas = ctx.canvas || null;
   const events = ctx.events || null;
   const settings = ctx.settings || null;
@@ -178,7 +232,7 @@ export function createInput(ctx) {
   function act(name) {
     let a = actions.get(name);
     if (!a) {
-      a = { name, value: 0, down: false, fp: false, fr: false, xp: false, xr: false, pendP: false, pendR: false, virtual: 0, vLatch: false, suppressed: false };
+      a = { name, value: 0, down: false, fp: false, fr: false, xp: false, xr: false, pendP: false, pendR: false, virtual: 0, vLatch: false, suppressed: false, heldFor: 0, holdNeed: 0 };
       actions.set(name, a);
       actionList.push(a);
     }
@@ -196,13 +250,16 @@ export function createInput(ctx) {
   let mouseLatch = 0;
   let wheelUp = 0;
   let wheelDown = 0;
+  let wheelUpHold = 0;
+  let wheelDownHold = 0;
   let lookAccX = 0;
   let lookAccY = 0;
-  let addAccX = 0;
+  let addAccX = 0;      // radians
   let addAccY = 0;
+  let panAccX = 0;      // px
+  let panAccY = 0;
   let pointerLocked = false;
   let wantUnlock = false;
-  let suppressClick = false;
   let mouseTravel = 0;
   /** @type {Gamepad|null} */
   let pad = null;
@@ -213,13 +270,16 @@ export function createInput(ctx) {
   let suppressHeld = false;
   let sensMouse = 1;
   let sensPad = 1;
+  let sensTouch = 1;
   let vibration = true;
   const look = { x: 0, y: 0 };
+  const pan = { x: 0, y: 0 };
 
   function readSettings() {
     if (!settings) return;
     sensMouse = Number(settings.get('controls.mouseSens', 1)) || 1;
     sensPad = Number(settings.get('controls.padSens', 1)) || 1;
+    sensTouch = Number(settings.get('controls.touchSens', 1)) || 1;
     vibration = settings.get('controls.vibration', true) !== false;
   }
   readSettings();
@@ -271,7 +331,7 @@ export function createInput(ctx) {
       if (typing(e)) return;
       // During play the game owns the keyboard (no page scroll on Space, no focus walk on Tab).
       // In menu/map contexts the DOM UI owns it, so native behaviour is left alone.
-      if (LOOK_CONTEXTS.has(context) && boundCodes.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey) e.preventDefault();
+      if (GAME_CONTEXTS.has(context) && boundCodes.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey) e.preventDefault();
       if (e.repeat) return;
       keys.add(e.code);
       keyLatch.add(e.code);
@@ -291,7 +351,6 @@ export function createInput(ctx) {
       if (canvas && !pointerLocked && LOOK_CONTEXTS.has(context) && device === 'kbm') {
         // First click captures the mouse; it must not also fire a weapon.
         api.requestPointerLock();
-        suppressClick = true;
         return;
       }
       mouse.buttons |= 1 << e.button;
@@ -299,7 +358,6 @@ export function createInput(ctx) {
     });
     listen(window, 'mouseup', (e) => {
       mouse.buttons &= ~(1 << e.button);
-      suppressClick = false;
     });
     listen(window, 'mousemove', (e) => {
       mouse.x = e.clientX;
@@ -308,16 +366,22 @@ export function createInput(ctx) {
         lookAccX += e.movementX || 0;
         lookAccY += e.movementY || 0;
         setDevice('kbm');
-      } else if (device !== 'kbm') {
-        mouseTravel += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
-        if (mouseTravel > DEVICE_SWITCH_MOUSE_PX * 20) {
-          mouseTravel = 0;
-          if (device !== 'touch') setDevice('kbm');
+      } else {
+        if (context === 'map' && (mouse.buttons & 1)) {
+          panAccX += e.movementX || 0;
+          panAccY += e.movementY || 0;
+        }
+        if (device !== 'kbm') {
+          mouseTravel += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
+          if (mouseTravel > DEVICE_SWITCH_MOUSE_PX * 20) {
+            mouseTravel = 0;
+            if (device !== 'touch') setDevice('kbm');
+          }
         }
       }
     });
     listen(target, 'wheel', (e) => {
-      if (LOOK_CONTEXTS.has(context) || context === 'map') e.preventDefault();
+      if (GAME_CONTEXTS.has(context) || context === 'map') e.preventDefault();
       if (e.deltaY > 0) wheelDown++;
       else if (e.deltaY < 0) wheelUp++;
     }, { passive: false });
@@ -333,7 +397,7 @@ export function createInput(ctx) {
         mouse.buttons = 0;
         // The browser swallows the Esc that releases the pointer, so treat an unexpected
         // release during play as the pause key.
-        if (!wantUnlock && LOOK_CONTEXTS.has(context) && document.hasFocus()) {
+        if (!wantUnlock && GAME_CONTEXTS.has(context) && document.hasFocus()) {
           const a = act('pause');
           a.vLatch = true;
         }
@@ -384,35 +448,48 @@ export function createInput(ctx) {
     return Math.sign(v) * (a - PAD_DEADZONE) / (1 - PAD_DEADZONE);
   }
 
-  function sample(name, b) {
+  function sample(b) {
     let v = 0;
-    if (b) {
-      if (b.keys && keyHeld(b.keys)) v += 1;
-      if (b.neg && keyHeld(b.neg)) v -= 1;
-      if (b.mouse) for (let i = 0; i < b.mouse.length; i++) if ((mouse.buttons | mouseLatch) & (1 << b.mouse[i])) v = 1;
-      if (b.wheel === 1 && wheelDown > 0) v = 1;
-      if (b.wheel === -1 && wheelUp > 0) v = 1;
-      if (pad) {
-        if (b.pad) for (let i = 0; i < b.pad.length; i++) v = Math.max(v, padButton(b.pad[i]));
-        if (b.padAxis) v += padAxis(b.padAxis[0]) * b.padAxis[1];
-      }
+    if (b.keys && keyHeld(b.keys)) v += 1;
+    if (b.neg && keyHeld(b.neg)) v -= 1;
+    if (b.mouse) for (let i = 0; i < b.mouse.length; i++) if ((mouse.buttons | mouseLatch) & (1 << b.mouse[i])) v = 1;
+    if (b.wheel === 1 && wheelDown > 0) v = 1;
+    if (b.wheel === -1 && wheelUp > 0) v = 1;
+    if (b.wheelAxis) v += b.wheelAxis * ((wheelDownHold > 0 ? 1 : 0) - (wheelUpHold > 0 ? 1 : 0));
+    if (pad) {
+      if (b.pad) for (let i = 0; i < b.pad.length; i++) v = Math.max(v, padButton(b.pad[i]));
+      if (b.padNeg) for (let i = 0; i < b.padNeg.length; i++) v -= padButton(b.padNeg[i]);
+      if (b.padAxis) v += padAxis(b.padAxis[0]) * b.padAxis[1];
     }
+    // a digital action bound to half of a stick must not fire on the opposite half
+    if (!b.analog && v < 0) v = 0;
     return v;
   }
 
   function update() {
     pollPad();
     const table = tables[context] || tables.foot;
-    const dt = ctx.time ? ctx.time.dt : 1 / 60;
+    const rdt = ctx.time && ctx.time.realDt > 0 ? ctx.time.realDt : FALLBACK_DT;
+
+    wheelDownHold = Math.min(WHEEL_AXIS_HOLD_MAX, wheelDownHold + wheelDown * WHEEL_AXIS_HOLD);
+    wheelUpHold = Math.min(WHEEL_AXIS_HOLD_MAX, wheelUpHold + wheelUp * WHEEL_AXIS_HOLD);
 
     for (let i = 0; i < actionList.length; i++) {
       const a = actionList[i];
-      let v = sample(a.name, table[a.name]);
+      const b = table[a.name];
+      let v = b ? sample(b) : 0;
       const deviceHeld = Math.abs(v) > DIGITAL_THRESHOLD;
       if (suppressHeld && deviceHeld && !a.down) a.suppressed = true;
       if (a.suppressed) {
         if (deviceHeld) v = 0;
         else a.suppressed = false;
+      }
+      a.holdNeed = b && b.hold ? b.hold : 0;
+      if (a.holdNeed > 0) {
+        a.heldFor = Math.abs(v) > DIGITAL_THRESHOLD ? a.heldFor + rdt : 0;
+        if (a.heldFor < a.holdNeed) v = 0;
+      } else {
+        a.heldFor = 0;
       }
       v += a.virtual;
       if (a.vLatch && Math.abs(v) < DIGITAL_THRESHOLD) v = 1;
@@ -427,30 +504,36 @@ export function createInput(ctx) {
       if (a.fr) a.pendR = true;
     }
 
-    // look
+    // look (radians)
     let lx = 0;
     let ly = 0;
     if (LOOK_CONTEXTS.has(context)) {
-      lx += lookAccX * sensMouse;
-      ly += lookAccY * sensMouse;
+      lx += lookAccX * MOUSE_RAD_PER_PX * sensMouse;
+      ly += lookAccY * MOUSE_RAD_PER_PX * sensMouse;
       if (pad) {
-        lx += padAxis(PA.RX) * PAD_LOOK_SPEED * sensPad * dt;
-        ly += padAxis(PA.RY) * PAD_LOOK_SPEED * sensPad * dt;
+        lx += padAxis(PA.RX) * PAD_LOOK_RATE * sensPad * rdt;
+        ly += padAxis(PA.RY) * PAD_LOOK_RATE * sensPad * rdt;
       }
     }
     look.x = lx + addAccX;
     look.y = ly + addAccY;
     lookAccX = lookAccY = addAccX = addAccY = 0;
+    pan.x = panAccX;
+    pan.y = panAccY;
+    panAccX = panAccY = 0;
 
     suppressHeld = false;
     keyLatch.clear();
     mouseLatch = 0;
     wheelUp = wheelDown = 0;
+    wheelDownHold = Math.max(0, wheelDownHold - rdt);
+    wheelUpHold = Math.max(0, wheelUpHold - rdt);
   }
 
   /** @type {Input} */
   const api = {
     look,
+    pan,
     mouse,
     get pad() {
       return pad;
@@ -466,11 +549,11 @@ export function createInput(ctx) {
       if (!tables[c]) throw new Error('input.setContext: unknown context "' + c + '"');
       if (c === context) return;
       // foot ↔ vehicle keeps holds alive (W keeps driving after you get in); any switch that
-      // involves a UI context makes held buttons wait for a release first.
+      // involves another context makes held buttons wait for a release first.
       const gameplay = (x) => x === 'foot' || x === 'vehicle';
       if (!gameplay(c) || !gameplay(context)) suppressHeld = true;
-      context = c;
-      if (hasDom && !LOOK_CONTEXTS.has(c) && pointerLocked) api.exitPointerLock();
+      context = /** @type {any} */ (c);
+      if (hasDom && !GAME_CONTEXTS.has(c) && pointerLocked) api.exitPointerLock();
       if (events) events.emit('input:context', { context: c });
     },
     get pointerLocked() {
@@ -506,6 +589,11 @@ export function createInput(ctx) {
       const a = actions.get(name);
       return a ? (inFixed ? a.xr : a.fr) : false;
     },
+    holdProgress(name) {
+      const a = actions.get(name);
+      if (!a || !(a.holdNeed > 0)) return 0;
+      return a.heldFor >= a.holdNeed ? 1 : a.heldFor / a.holdNeed;
+    },
     setVirtual(name, value) {
       const a = act(name);
       const v = value === true ? 1 : value === false || value === null || value === undefined ? 0 : Number(value) || 0;
@@ -518,9 +606,14 @@ export function createInput(ctx) {
         actionList[i].vLatch = false;
       }
     },
-    addLook(dx, dy) {
-      addAccX += dx;
-      addAccY += dy;
+    addLook(dx, dy, radians) {
+      const k = radians ? 1 : TOUCH_RAD_PER_PX * sensTouch;
+      addAccX += dx * k;
+      addAccY += dy * k;
+    },
+    addPan(dx, dy) {
+      panAccX += dx;
+      panAccY += dy;
     },
     vibrate(strength, ms) {
       if (!vibration || !hasDom) return;

@@ -31,6 +31,8 @@ const DEFAULT_BUDGET_MS = 4;
  *           run matching queued tasks to completion right now, ignoring the frame budget
  *           (tests / teleports). Tasks sleeping on a Promise cannot be flushed. Returns tasks finished.
  * @property {{lastMs: number, maxMs: number, slices: number, completed: number}} stats
+ * @property {string|null} owner                         Loader only: tag given to tasks queued from now on.
+ * @property {(tag: string) => number} cancelOwned       Loader only: cancel the unfinished tasks carrying `tag`.
  */
 
 /**
@@ -42,7 +44,10 @@ export function createScheduler(deps = {}) {
   const onError = deps.onError || ((label, err) => console.error('[scheduler] task "' + label + '" failed', err));
   /** @type {any[]} */
   const queue = []; // runnable tasks, kept in insertion order; the best one is searched per slice
+  /** @type {Set<any>} tasks sleeping on a promise (so cancelOwned can find them) */
+  const sleepers = new Set();
   let waiting = 0;
+  let owner = null;
   let seq = 0;
   let budget = DEFAULT_BUDGET_MS;
   /** @type {Array<() => void>} */
@@ -108,10 +113,12 @@ export function createScheduler(deps = {}) {
       removeFromQueue(task);
       task.state = 'waiting';
       waiting++;
+      sleepers.add(task);
       v.then(
         (val) => {
           if (task.state !== 'waiting') return;
           waiting--;
+          sleepers.delete(task);
           task.state = 'queued';
           task.sendValue = val;
           queue.push(task);
@@ -119,6 +126,7 @@ export function createScheduler(deps = {}) {
         (err) => {
           if (task.state !== 'waiting') return;
           waiting--;
+          sleepers.delete(task);
           task.state = 'queued';
           task.throwValue = err === undefined ? new Error('rejected') : err;
           queue.push(task);
@@ -155,10 +163,13 @@ export function createScheduler(deps = {}) {
       sendValue: undefined,
       throwValue: undefined,
       onDone: opts.onDone || null,
+      owner,
       cancel() {
         if (task.state !== 'queued' && task.state !== 'waiting') return;
-        if (task.state === 'waiting') waiting--;
-        else removeFromQueue(task);
+        if (task.state === 'waiting') {
+          waiting--;
+          sleepers.delete(task);
+        } else removeFromQueue(task);
         const g = task.gen;
         const err = new Error('cancelled: ' + task.label);
         /** @type {any} */ (err).cancelled = true;
@@ -186,6 +197,19 @@ export function createScheduler(deps = {}) {
     },
     setBudget(ms) {
       budget = Math.max(0, Number(ms) || 0);
+    },
+    get owner() {
+      return owner;
+    },
+    set owner(tag) {
+      owner = tag === undefined ? null : tag;
+    },
+    cancelOwned(tag) {
+      const mine = [];
+      for (let i = 0; i < queue.length; i++) if (queue[i].owner === tag) mine.push(queue[i]);
+      for (const t of sleepers) if (t.owner === tag) mine.push(t);
+      for (let i = 0; i < mine.length; i++) mine[i].cancel();
+      return mine.length;
     },
     addTask,
     add(src, opts = {}) {

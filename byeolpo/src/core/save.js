@@ -11,7 +11,8 @@ const FORMAT_VERSION = 1;
  *
  * @typedef {Object} Save
  * @property {(name: string, provider: SaveProvider) => void} registerProvider
- *           Allowed during init. Providers are restored in registration order.
+ *           Allowed during init. Providers are restored in registration order. Registering a
+ *           name twice THROWS (GAME_PROMPT §13.13): one system owns one slice of the save file.
  * @property {(slot?: string) => boolean} saveGame      write a slot ('auto' by default); false on failure
  * @property {(slot?: string) => boolean} loadGame      restore a slot; false if missing/corrupt
  * @property {(slot?: string) => boolean} hasGame
@@ -19,6 +20,9 @@ const FORMAT_VERSION = 1;
  * @property {(slot?: string) => {time: number, version: number}|null} info   metadata without restoring
  * @property {(slot?: string) => any} peek              raw parsed save data or null (read-only use)
  * @property {string[]} providers                       registered provider names
+ * @property {string|null} owner                         Loader only: tag given to providers registered from now on.
+ * @property {(tag: string) => number} removeOwned       Loader only: forget the providers of a system whose
+ *           init failed, so that its stub can register the same name.
  */
 
 /**
@@ -33,6 +37,9 @@ export function createSave(deps) {
   const report = deps.onError || ((sys, phase, err) => console.error('[save] ' + sys + ' ' + phase, err));
   /** @type {Map<string, SaveProvider>} */
   const providers = new Map();
+  /** @type {Map<string, string|null>} provider name → owner tag */
+  const owners = new Map();
+  let owner = null;
 
   function read(slot) {
     try {
@@ -54,7 +61,27 @@ export function createSave(deps) {
       if (!provider || typeof provider.serialize !== 'function' || typeof provider.deserialize !== 'function') {
         throw new TypeError('save.registerProvider("' + name + '"): needs serialize() and deserialize()');
       }
+      if (providers.has(name)) {
+        throw new Error('save.registerProvider("' + name + '"): already registered' + (owners.get(name) ? ' by "' + owners.get(name) + '"' : ''));
+      }
       providers.set(name, provider);
+      owners.set(name, owner);
+    },
+    get owner() {
+      return owner;
+    },
+    set owner(tag) {
+      owner = tag === undefined ? null : tag;
+    },
+    removeOwned(tag) {
+      let n = 0;
+      for (const [name, o] of owners) {
+        if (o !== tag) continue;
+        owners.delete(name);
+        providers.delete(name);
+        n++;
+      }
+      return n;
     },
     saveGame(slot = 'auto') {
       const out = { v: FORMAT_VERSION, time: Date.now(), providers: {} };

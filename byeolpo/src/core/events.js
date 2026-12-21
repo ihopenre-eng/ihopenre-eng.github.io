@@ -12,6 +12,9 @@
  * @property {(type: string, payload?: any) => void} emit   Deliver synchronously, in subscription order.
  * @property {(type: string) => Promise<any>} wait          Promise for the next emission of `type`.
  * @property {(type?: string) => number} count              Listener count (all types if omitted).
+ * @property {string|null} owner                            Loader only: tag given to listeners added from now on.
+ * @property {(tag: string) => number} removeOwned          Loader only: drop every listener carrying `tag`
+ *           (a system whose init failed must not keep reacting next to its stub). Returns the count.
  */
 
 /**
@@ -22,6 +25,9 @@
 export function createEvents(onError) {
   /** @type {Map<string, Array<Function|null>>} */
   const map = new Map();
+  /** @type {WeakMap<Function, string>} listener → owner tag (see `owner`) */
+  const owners = new WeakMap();
+  let owner = null;
   let depth = 0;
   let dirty = false;
 
@@ -51,6 +57,7 @@ export function createEvents(onError) {
     let list = map.get(type);
     if (!list) map.set(type, (list = []));
     list.push(fn);
+    if (owner !== null) owners.set(fn, owner);
     return () => off(type, fn);
   }
 
@@ -104,7 +111,33 @@ export function createEvents(onError) {
     return n;
   }
 
-  return { on, once, off, emit, wait, count };
+  function removeOwned(tag) {
+    let n = 0;
+    for (const list of map.values()) {
+      for (let i = 0; i < list.length; i++) {
+        const fn = list[i];
+        if (fn && owners.get(fn) === tag) {
+          list[i] = null;
+          n++;
+        }
+      }
+    }
+    if (n > 0) {
+      dirty = true;
+      if (depth === 0) compact();
+    }
+    return n;
+  }
+
+  return {
+    on, once, off, emit, wait, count, removeOwned,
+    get owner() {
+      return owner;
+    },
+    set owner(tag) {
+      owner = tag === undefined ? null : tag;
+    },
+  };
 }
 
 export default createEvents;

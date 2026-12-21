@@ -21,6 +21,36 @@ const DEFAULT_STATIC_FRICTION = 0.9;
 export const G = Object.freeze({ STATIC: 1, VEHICLE: 2, CHARACTER: 4, PROP: 8, DEBRIS: 16, SENSOR: 32, WHEEL: 64, ALL: 0xffff });
 
 /**
+ * The collision matrix (GAME_PROMPT §13.7): `MASK.<GROUP>` is the filter of a collider that is
+ * a member of `G.<GROUP>`, i.e. always write `physics.groups(G.VEHICLE, MASK.VEHICLE)`. The
+ * matrix is symmetric, so a pair either interacts in both directions or not at all:
+ *
+ * |           | STATIC | VEHICLE | CHARACTER | PROP | DEBRIS | SENSOR | WHEEL |
+ * |-----------|:------:|:-------:|:---------:|:----:|:------:|:------:|:-----:|
+ * | STATIC    |        |    ●    |     ●     |  ●   |   ●    |        |   ●   |
+ * | VEHICLE   |   ●    |    ●    |     ●     |  ●   |   ●    |   ●    |   ●   |
+ * | CHARACTER |   ●    |    ●    |     ●     |  ●   |        |   ●    |       |
+ * | PROP      |   ●    |    ●    |     ●     |  ●   |   ●    |        |   ●   |
+ * | DEBRIS    |   ●    |    ●    |           |  ●   |        |        |       |
+ * | SENSOR    |        |    ●    |     ●     |      |        |        |       |
+ * | WHEEL     |   ●    |    ●    |           |  ●   |        |        |       |
+ *
+ * WHEEL is for wheel ray/shape casts and wheel colliders: they see the ground, props and other
+ * vehicles (exclude your own chassis with `excludeBody`). Kinematic character capsules also get
+ * `setSolverGroups(physics.groups(G.CHARACTER, 0))` so they exchange events but no forces (§13.7).
+ * @typedef {{STATIC: number, VEHICLE: number, CHARACTER: number, PROP: number, DEBRIS: number, SENSOR: number, WHEEL: number}} GroupMasks
+ */
+export const MASK = Object.freeze({
+  STATIC: G.VEHICLE | G.CHARACTER | G.PROP | G.DEBRIS | G.WHEEL,
+  VEHICLE: G.STATIC | G.VEHICLE | G.CHARACTER | G.PROP | G.DEBRIS | G.SENSOR | G.WHEEL,
+  CHARACTER: G.STATIC | G.VEHICLE | G.CHARACTER | G.PROP | G.SENSOR,
+  PROP: G.STATIC | G.VEHICLE | G.CHARACTER | G.PROP | G.DEBRIS | G.WHEEL,
+  DEBRIS: G.STATIC | G.VEHICLE | G.PROP,
+  SENSOR: G.VEHICLE | G.CHARACTER,
+  WHEEL: G.STATIC | G.VEHICLE | G.PROP,
+});
+
+/**
  * Pack Rapier interaction groups: `member` = the groups a collider belongs to, `filter` = the
  * groups it interacts with. Two colliders interact when each one's membership intersects the
  * other's filter.
@@ -71,8 +101,9 @@ export function groups(member, filter) {
  * @property {any} RAPIER
  * @property {GroupBits} G
  * @property {(member: number, filter: number) => number} groups
- * @property {{static: number, vehicle: number, character: number, prop: number, debris: number, sensor: number}} preset
- *           ready-made packed groups for the usual body kinds
+ * @property {GroupMasks} MASK                            collision matrix: the only filters game code uses (§13.7)
+ * @property {{static: number, vehicle: number, character: number, prop: number, debris: number, sensor: number, wheel: number}} preset
+ *           ready-made packed groups: `preset.vehicle === groups(G.VEHICLE, MASK.VEHICLE)` etc.
  * @property {() => void} step                            advance one fixed step (main.js only)
  * @property {() => void} refreshQueries                  make freshly added colliders visible to queries without advancing time
  * @property {number} alpha                               render interpolation factor 0..1 (set by main.js)
@@ -122,12 +153,13 @@ export function createPhysics(RAPIER, deps = {}) {
 
   const ALL_GROUPS = groups(G.ALL, G.ALL);
   const preset = Object.freeze({
-    static: groups(G.STATIC, G.VEHICLE | G.CHARACTER | G.PROP | G.DEBRIS | G.WHEEL),
-    vehicle: groups(G.VEHICLE, G.STATIC | G.VEHICLE | G.CHARACTER | G.PROP | G.DEBRIS | G.SENSOR),
-    character: groups(G.CHARACTER, G.STATIC | G.VEHICLE | G.CHARACTER | G.PROP | G.SENSOR),
-    prop: groups(G.PROP, G.STATIC | G.VEHICLE | G.CHARACTER | G.PROP | G.DEBRIS),
-    debris: groups(G.DEBRIS, G.STATIC | G.VEHICLE | G.PROP),
-    sensor: groups(G.SENSOR, G.VEHICLE | G.CHARACTER),
+    static: groups(G.STATIC, MASK.STATIC),
+    vehicle: groups(G.VEHICLE, MASK.VEHICLE),
+    character: groups(G.CHARACTER, MASK.CHARACTER),
+    prop: groups(G.PROP, MASK.PROP),
+    debris: groups(G.DEBRIS, MASK.DEBRIS),
+    sensor: groups(G.SENSOR, MASK.SENSOR),
+    wheel: groups(G.WHEEL, MASK.WHEEL),
   });
 
   // ---- scratch objects (no per-call allocation on the JS side) ----
@@ -302,6 +334,7 @@ export function createPhysics(RAPIER, deps = {}) {
     world,
     RAPIER,
     G,
+    MASK,
     groups,
     preset,
     stats,

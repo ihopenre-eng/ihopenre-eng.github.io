@@ -1,0 +1,16 @@
+{
+  "name": "byeolpo",
+  "private": true,
+  "type": "module",
+  "description": "별포 BYEOLPO — an original browser 3D open-world game. No build step: open index.html through any static server.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "serve": "node tools/serve.mjs",
+    "test": "node --import ./tools/register.mjs --test tests/",
+    "smoke": "node tools/smoke.mjs",
+    "models": "node tools/build-models.mjs"
+  }
+}

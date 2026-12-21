@@ -51,6 +51,18 @@ export const BOOT = Object.freeze({
   initTimeoutSec: 90,
   /** scheduler budget per pump while the boot screen is up (ms) */
   loadBudgetMs: 14,
+  /** `world.ready()` at boot gives up after this long and the game starts anyway (s) */
+  worldTimeoutSec: 240,
+  /** entries kept in `__bp.errors`; later errors are only counted */
+  maxErrors: 200,
+});
+
+/** Hook isolation (GAME_PROMPT §6.3). */
+export const ISOLATION = Object.freeze({
+  /** consecutive throws of one hook of one system before that hook is switched off */
+  maxConsecutive: 3,
+  /** total throws of one hook of one system before it is switched off (flaky hooks) */
+  maxTotal: 30,
 });
 
 /** Surface kinds (GAME_PROMPT §6.10). */
@@ -106,7 +118,9 @@ function num(v) {
  * @property {Record<string,string>} raw   every parameter as given (systems may read their own extras here)
  * @property {string[]|null} only          real modules for these systems only
  * @property {string[]|null} stub          stubs for these systems
- * @property {boolean} autostart           skip the menu
+ * @property {boolean} autostart           skip the menu (also true with `new` / `continue`)
+ * @property {boolean} newGame             `?new=1`: start a fresh game right away (§13.13; read by `flow`)
+ * @property {boolean} continueGame        `?continue=1`: load the auto save right away (§13.13; read by `flow`)
  * @property {boolean} test                deterministic test mode (1 step per rendered frame)
  * @property {string} seed                 world seed
  * @property {number|null} time            hour of day to force (0..24)
@@ -140,7 +154,9 @@ export function parseParams(raw) {
     raw,
     only: list(raw.only),
     stub: list(raw.stub),
-    autostart: flag(raw.autostart),
+    autostart: flag(raw.autostart) || flag(raw.new) || flag(raw.continue),
+    newGame: flag(raw.new),
+    continueGame: flag(raw.continue) && !flag(raw.new),
     test: flag(raw.test),
     seed: raw.seed ? String(raw.seed) : 'byeolpo',
     time: num(raw.time),
@@ -166,6 +182,7 @@ export function parseParams(raw) {
  * @property {typeof PALETTE} palette
  * @property {typeof STORAGE} storage
  * @property {typeof BOOT} boot
+ * @property {typeof ISOLATION} isolation
  * @property {typeof SCHEDULER_BUDGET} schedulerBudget
  * @property {readonly string[]} surfaces
  * @property {readonly string[]} colliderTypes
@@ -196,6 +213,7 @@ export function createConfig(rawParams, env) {
     palette: PALETTE,
     storage: STORAGE,
     boot: BOOT,
+    isolation: ISOLATION,
     schedulerBudget: SCHEDULER_BUDGET,
     surfaces: SURFACES,
     colliderTypes: COLLIDER_TYPES,

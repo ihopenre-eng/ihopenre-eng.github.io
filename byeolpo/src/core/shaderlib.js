@@ -1,22 +1,30 @@
 // 별포 BYEOLPO — core/shaderlib.js
 // Shared GLSL (`ctx.shaderlib`). Everything is registered as a three.js shader chunk so any
 // shader — built-in material patch or custom ShaderMaterial — can pull it in with
-// `#include <bp_...>`. Includes are resolved when a program is compiled, so a chunk replaced
+// `#include <...>`. Includes are resolved when a program is compiled, so a chunk replaced
 // during init (env installing the real atmosphere) reaches every material automatically.
 //
+//   #include <bpFogPars>      fragment GLOBAL scope: fog uniforms + `vec3 bpApplyFog(vec3 color, vec3 worldPos)`
+//   #include <bpApplyFog>     inside main(), after the colour is final: fogs gl_FragColor.rgb using
+//                             BP_WORLD_POS (#define BP_WORLD_POS <your world-position varying>;
+//                             default vWorldPosition). Or call bpApplyFog(color, worldPos) yourself.
 //   #include <bp_noise>       hash / value / perlin / simplex / fbm / voronoi (see NOISE_GLSL)
 //   #include <bp_common>      small colour & math helpers
-//   #include <bp_fog_pars>    fragment scope: uniforms + `vec3 bpApplyFog(vec3 color, vec3 worldPos)`
-//   #include <bp_fog_apply>   inside main(): fogs gl_FragColor.rgb using BP_WORLD_POS
-//                             (#define BP_WORLD_POS <your world-position varying>; default vWorldPosition)
 //
-// Custom ShaderMaterial recipe (GAME_PROMPT §6.8):
-//   uniforms: { ...ctx.uniforms.fog(), ...ctx.uniforms.pick('uTime') , myUniform: {value: 1} }
-//   fragment: `${shaderlib.bpFogPars} ... col = bpApplyFog(col, vWorldPos);`
-// The core version of the fog chunk is a PLACEHOLDER (exponential height fog + sun glow); the
-// env system replaces it through `shaderlib.setFog()`.
+// Atmosphere contract (GAME_PROMPT §6.8, §13.6): core registers both fog chunks at boot with a
+// PLACEHOLDER (exponential height fog + sun glow). env replaces them in its init — either by
+// assigning THREE.ShaderChunk.bpFogPars / bpApplyFog directly or, better, with
+// `shaderlib.setFog({pars, apply?, uniforms})`, which also tells the core which uniform
+// objects the new chunk needs.
+//
+// Custom ShaderMaterial recipe — nothing but the include and the call:
+//   fragmentShader: `#include <bpFogPars>
+//                    varying vec3 vWorldPos; ... gl_FragColor.rgb = bpApplyFog( col, vWorldPos );`
+// The uniforms are wired automatically: when a ShaderMaterial is compiled, the fog uniforms
+// and every global `ctx.uniforms` entry that its source mentions (uTime, uSunDir, uWetness ...)
+// are added to `material.uniforms` unless the material already defines them.
 
-import { ShaderChunk } from 'three';
+import { ShaderChunk, ShaderMaterial } from 'three';
 
 /** GLSL ES 3.00 noise library. All functions are prefixed `bp` and include-guarded. */
 export const NOISE_GLSL = /* glsl */ `
@@ -191,21 +199,72 @@ void main() {
 
 /**
  * @typedef {Object} ShaderLib
- * @property {string} bpFogPars     `#include <bp_fog_pars>` — put at fragment global scope
- * @property {string} bpApplyFog    `#include <bp_fog_apply>` — put at the end of main()
+ * @property {string} bpFogPars     the line `#include <bpFogPars>` — put at fragment global scope
+ * @property {string} bpApplyFog    the line `#include <bpApplyFog>` — put at the end of main()
  * @property {string} noise         `#include <bp_noise>`
  * @property {string} common        `#include <bp_common>`
  * @property {string} fullscreenVertex
- * @property {{pars: string, apply: string}} fog   GLSL the fog includes currently expand to
+ * @property {{pars: string, apply: string}} fog   GLSL the two fog includes currently expand to
  * @property {(def: {pars: string, apply?: string, uniforms?: Record<string, {value:any}>}) => void} setFog
- *           Install the real atmosphere (env). `pars` must define
+ *           Install the real atmosphere (env, during init). `pars` must define
  *           `vec3 bpApplyFog(vec3 color, vec3 worldPos)`; prefix its uniforms `bpFog*` so they
- *           never clash with a shader's own declarations. `uniforms` is what
- *           `ctx.uniforms.fog()` hands to custom materials afterwards.
+ *           never clash with a shader's own declarations. `uniforms` maps those GLSL names to
+ *           uniform objects; it is what gets auto-wired into custom materials afterwards
+ *           (and what `ctx.uniforms.fog()` returns).
  * @property {(name: string, glsl: string) => string} chunk
- *           Register `#include <name>` (use a `bp_` prefix); returns the include line.
+ *           Register `#include <name>` (use a `bp` prefix); returns the include line.
+ * @property {(material: any, shader: {uniforms: any, vertexShader: string, fragmentShader: string}) => void} wireUniforms
+ *           Add the fog uniforms / mentioned global uniforms to `shader.uniforms` (missing keys
+ *           only). Runs automatically for every ShaderMaterial; exposed for materials.js.
+ * @property {(u: any) => boolean} isShared
+ *           true if `u` is one of the shared global / fog uniform objects (materials.clone re-links them)
  * @property {number} fogVersion    bumped by setFog (materials use it in their cache key)
  */
+
+// One ShaderMaterial.prototype hook serves whichever context was created last (a page has one).
+/** @type {{uniforms: any}|null} */
+let active = null;
+/** @type {Map<string, RegExp>} */
+const wordPatterns = new Map();
+
+function mentions(src, name) {
+  if (src.indexOf(name) < 0) return false;
+  let re = wordPatterns.get(name);
+  if (!re) wordPatterns.set(name, (re = new RegExp('\\b' + name + '\\b')));
+  return re.test(src);
+}
+
+function wireUniforms(material, shader) {
+  const a = active;
+  if (!a || !shader || !shader.uniforms) return;
+  const target = shader.uniforms;
+  let src = (shader.fragmentShader || '') + '\n' + (shader.vertexShader || '');
+  if (src.indexOf('bpApplyFog') >= 0 || src.indexOf('bpFogPars') >= 0) {
+    // Always the shared objects: three's Material.clone() deep-copies uniforms, and a private
+    // copy of a fog uniform is never what anyone wants.
+    const fog = a.uniforms.fog();
+    for (const k in fog) target[k] = fog[k];
+    // env's chunk may read global uniforms by their own names as well
+    src += '\n' + (ShaderChunk.bpFogPars || '');
+  }
+  const names = a.uniforms.names;
+  for (let i = 0; i < names.length; i++) {
+    const n = names[i];
+    if (!(n in target) && mentions(src, n)) target[n] = a.uniforms[n];
+  }
+}
+
+function installAutoWire() {
+  const proto = /** @type {any} */ (ShaderMaterial.prototype);
+  if (proto.__bpAutoWire) return;
+  // Material.prototype.onBeforeCompile is an empty method, so nothing is lost by overriding it
+  // for shader materials. Instances that get their own hook (materials.patch) call
+  // shaderlib.wireUniforms from the composed hook instead.
+  proto.onBeforeCompile = function bpAutoWire(shader) {
+    wireUniforms(this, shader);
+  };
+  Object.defineProperty(proto, '__bpAutoWire', { value: true, enumerable: false });
+}
 
 /**
  * @param {{uniforms?: import('./uniforms.js').Uniforms, onFogChanged?: () => void}} [deps]
@@ -215,26 +274,30 @@ export function createShaderLib(deps = {}) {
   const chunks = /** @type {Record<string, string>} */ (ShaderChunk);
   chunks.bp_noise = NOISE_GLSL;
   chunks.bp_common = COMMON_GLSL;
-  chunks.bp_fog_pars = FOG_PARS_PLACEHOLDER;
-  chunks.bp_fog_apply = FOG_APPLY_DEFAULT;
+  chunks.bpFogPars = FOG_PARS_PLACEHOLDER;
+  chunks.bpApplyFog = FOG_APPLY_DEFAULT;
+  if (deps.uniforms) {
+    active = { uniforms: deps.uniforms };
+    installAutoWire();
+  }
 
   /** @type {ShaderLib} */
   const lib = {
-    bpFogPars: '#include <bp_fog_pars>',
-    bpApplyFog: '#include <bp_fog_apply>',
+    bpFogPars: '#include <bpFogPars>',
+    bpApplyFog: '#include <bpApplyFog>',
     noise: '#include <bp_noise>',
     common: '#include <bp_common>',
     fullscreenVertex: FULLSCREEN_VERTEX,
     fogVersion: 0,
     get fog() {
-      return { pars: chunks.bp_fog_pars, apply: chunks.bp_fog_apply };
+      return { pars: chunks.bpFogPars, apply: chunks.bpApplyFog };
     },
     setFog(def) {
       if (!def || typeof def.pars !== 'string' || def.pars.indexOf('bpApplyFog') < 0) {
         throw new Error('shaderlib.setFog: `pars` must define vec3 bpApplyFog(vec3 color, vec3 worldPos)');
       }
-      chunks.bp_fog_pars = def.pars;
-      if (typeof def.apply === 'string') chunks.bp_fog_apply = def.apply;
+      chunks.bpFogPars = def.pars;
+      if (typeof def.apply === 'string') chunks.bpApplyFog = def.apply;
       if (def.uniforms && deps.uniforms) deps.uniforms.setFogUniforms(def.uniforms);
       lib.fogVersion++;
       if (deps.onFogChanged) deps.onFogChanged();
@@ -242,6 +305,16 @@ export function createShaderLib(deps = {}) {
     chunk(name, glsl) {
       chunks[name] = glsl;
       return '#include <' + name + '>';
+    },
+    wireUniforms,
+    isShared(u) {
+      const g = deps.uniforms;
+      if (!g || !u) return false;
+      const names = g.names;
+      for (let i = 0; i < names.length; i++) if (g[names[i]] === u) return true;
+      const fog = g.fog();
+      for (const k in fog) if (fog[k] === u) return true;
+      return false;
     },
   };
   return lib;

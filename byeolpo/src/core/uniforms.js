@@ -29,7 +29,7 @@ import { Vector3, Vector4, Color } from 'three';
  * | uRain            | float   | env         | 0 .. 1 current rainfall                                        |
  * | uWind            | vec3    | env         | xz = unit wind direction, y = strength (0 calm .. 1 storm)     |
  * | uLightning       | float   | env         | 0 .. 1 flash                                                   |
- * | uExposure        | float   | env         | scene exposure target (gfx applies it)                         |
+ * | uExposure        | float   | gfx         | exposure actually applied by the final pass (§13.6)            |
  *
  * @typedef {{value: any}} U
  * @typedef {Object} Uniforms
@@ -45,8 +45,9 @@ import { Vector3, Vector4, Color } from 'three';
  *           Register an extra shared uniform (returns the existing object if already present).
  * @property {(name: string) => boolean} has
  * @property {() => Record<string, U>} fog
- *           The uniforms required by the shaderlib fog chunks (`bp_fog_pars`), keyed by their
- *           GLSL names. Spread into every custom ShaderMaterial that calls `bpApplyFog`.
+ *           The uniforms required by the fog chunk (`#include <bpFogPars>`), keyed by their GLSL
+ *           names. ShaderMaterials get them wired automatically (see shaderlib.js); spread this
+ *           only where that cannot happen (a RawShaderMaterial compiled outside the renderer).
  * @property {(map: Record<string, U>) => void} setFogUniforms   used by shaderlib.setFog (env)
  * @property {string[]} names
  */

@@ -46,6 +46,14 @@ export function createAssets(ctx) {
     return new URL(path, ctx.config.baseUrl).href;
   }
 
+  // Node (headless tests): fetch() cannot read file: URLs, so go through the file system.
+  const nodeFile = (u) => typeof window === 'undefined' && u.startsWith('file:');
+  async function readNode(u, encoding) {
+    const fs = await import('node:fs/promises');
+    const { fileURLToPath } = await import('node:url');
+    return fs.readFile(fileURLToPath(u), encoding);
+  }
+
   function getLoader() {
     if (!loaderPromise) {
       // Loaded on first use so pages that never touch a model do not pay for the loader.
@@ -67,6 +75,10 @@ export function createAssets(ctx) {
     glb(path) {
       const u = url(path);
       let p = glbCache.get(u);
+      if (!p && nodeFile(u)) {
+        // GLTFLoader needs fetch + image decoding; headless code must not depend on models.
+        return Promise.reject(new Error('assets.glb: not available without a browser (' + path + ')'));
+      }
       if (!p) {
         p = getLoader().then((loader) => new Promise((resolve, reject) => {
           loader.load(u, (gltf) => {
@@ -83,6 +95,15 @@ export function createAssets(ctx) {
     json(path, opts) {
       const u = url(path);
       let p = jsonCache.get(u);
+      if (!p && nodeFile(u)) {
+        p = readNode(u, 'utf8').then((text) => JSON.parse(String(text)), (err) => {
+          if (opts && opts.optional) return null;
+          throw new Error('assets.json: cannot read ' + u + ' (' + ((err && err.code) || err) + ')');
+        });
+        jsonCache.set(u, p);
+        p.catch(() => jsonCache.delete(u));
+        return p;
+      }
       if (!p && opts && opts.optional) {
         // Probe quietly first: a 404 fetched from the page is always logged as a console error.
         p = probeUrl(u).then((ok) => (ok ? fetch(u).then((res) => (res.ok ? res.json() : null)) : null)).catch(() => null);
@@ -105,6 +126,7 @@ export function createAssets(ctx) {
     },
     buffer(path) {
       const u = url(path);
+      if (nodeFile(u)) return readNode(u).then((buf) => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
       return fetch(u).then((res) => {
         if (!res.ok) throw new Error('assets.buffer: ' + res.status + ' for ' + u);
         return res.arrayBuffer();

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>별포 BYEOLPO — 옛골, 비 오는 밤</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070b; overflow: hidden; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #cap {
+    position: fixed; left: 24px; bottom: 20px; color: #f2f0ea; font: 13px/1.5 system-ui, sans-serif;
+    letter-spacing: .02em; opacity: .75; pointer-events: none; text-shadow: 0 1px 3px #000;
+  }
+  #cap b { font-size: 15px; color: #ffb547; font-weight: 700; }
+  body.shot #cap { display: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "../vendor/three/build/three.module.js",
+  "three/addons/": "../vendor/three/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="cap"><b>별포 · 옛골</b> — 비 오는 밤 &nbsp;|&nbsp; 드래그: 시점 · WASD/방향키: 이동 · 1–4: 카메라</div>
+<script type="module" src="./yetgol.js"></script>
+</body>
+</html>

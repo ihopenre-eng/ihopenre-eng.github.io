@@ -208,8 +208,8 @@
   <body>
     <aside class="site-dock" id="site-navigation" aria-label="사이트 내비게이션" aria-describedby="dock-swipe-help">
       <nav class="dock-tabs" role="tablist" aria-label="포트폴리오 분류" aria-orientation="vertical" aria-owns="contact-trigger">
-        <button class="dock-tab" type="button" role="tab" aria-label="Security, 19건" aria-selected="true" aria-controls="security-panel" id="security-tab" data-tab="security-panel" data-route="security">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.3 3 7.5 7.5 9.5 4.5-2 7.5-5.2 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></svg><span class="dock-tab-label">Security <small>19</small></span>
+        <button class="dock-tab" type="button" role="tab" aria-label="Security, 20건" aria-selected="true" aria-controls="security-panel" id="security-tab" data-tab="security-panel" data-route="security">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.3 3 7.5 7.5 9.5 4.5-2 7.5-5.2 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></svg><span class="dock-tab-label">Security <small>20</small></span>
         </button>
         <button class="dock-tab" type="button" role="tab" aria-label="Contributions, 36건" aria-selected="false" aria-controls="prs-panel" id="prs-tab" data-tab="prs-panel" data-route="contributions" tabindex="-1">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10m12 0v-4c0-4-8-3-8-7m0 0 3-3m-3 3 3 3"/></svg><span class="dock-tab-label">Contributions <small>36</small></span>
@@ -236,7 +236,7 @@
     <main>
       <div class="tab-panel" id="security-panel" role="tabpanel" aria-labelledby="security-tab">
         <div class="content-subtabs" role="tablist" aria-label="Security 분류">
-          <button class="content-subtab" id="security-vulnerabilities-tab" type="button" role="tab" data-security-kind="vulnerabilities" aria-controls="security-vulnerabilities-list" aria-selected="true">Vulnerabilities <small>16</small></button>
+          <button class="content-subtab" id="security-vulnerabilities-tab" type="button" role="tab" data-security-kind="vulnerabilities" aria-controls="security-vulnerabilities-list" aria-selected="true">Vulnerabilities <small>17</small></button>
           <button class="content-subtab" id="security-ctf-tab" type="button" role="tab" data-security-kind="ctf" aria-controls="security-ctf-list" aria-selected="false" tabindex="-1">CTF <small>06</small></button>
           <button class="content-subtab" id="security-bugbounty-tab" type="button" role="tab" data-security-kind="bugbounty" aria-controls="security-bugbounty-list" aria-selected="false" tabindex="-1">Bug Bounty <small>02</small></button>
         </div>
@@ -280,6 +280,7 @@
           <h2 id="ghsa-title">GHSA</h2>
           <ul>
             <li><a class="cve-row" href="https://github.com/oauth2-proxy/oauth2-proxy/security/advisories/GHSA-wr5q-7wxw-x568"><span class="cve-code">GHSA-wr5q-7wxw-x568</span><span class="ck-target">oauth2-proxy</span><span class="cve-severity">CRITICAL</span><span class="cve-desc"><strong>Authentication bypass.</strong> Spoofed client-IP headers satisfy <code>--trusted-ip</code> behind <code>--reverse-proxy</code>.</span></a></li>
+            <li><a class="cve-row" href="https://github.com/tdewolff/minify/security/advisories/GHSA-q49v-r332-7vq3"><span class="cve-code">GHSA-q49v-r332-7vq3</span><span class="ck-target">minify</span><span class="cve-severity">MEDIUM</span><span class="cve-desc"><strong>XSS via minified noscript.</strong> Decoding <code>&amp;lt;</code> in attribute values lets an escaped <code>&lt;/noscript&gt;</code> close the element and inject live markup.</span></a></li>
             <li><a class="cve-row" href="https://github.com/OpenPrinting/ipp-usb/security/advisories/GHSA-285x-96hv-9h6j"><span class="cve-code">GHSA-285x-96hv-9h6j</span><span class="ck-target">ipp-usb</span><span class="cve-desc"><strong>UID authentication bypass.</strong> Closing the client socket early makes a local user pass the <code>[auth uid]</code> check as root.</span></a></li>
           </ul>
         </section>
